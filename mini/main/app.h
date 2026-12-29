@@ -1,0 +1,70 @@
+#pragma once
+/* esp32flight mini: Sunton ESP32-2424S012 (ESP32-C3, round 240x240) */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define MAX_FLIGHTS 24
+
+typedef struct {
+    char  hex[8], callsign[10], reg[12], type[8];
+    float lat, lon;
+    int   alt_ft, vrate_fpm;
+    float gs_kts, track_deg;
+    float dist_km, dir_deg;
+    bool  military, heli;
+    int64_t fix_us;              /* when the position was valid */
+} flight_t;
+
+typedef struct {
+    char  callsign[10];          /* the flight this answer belongs to */
+    bool  valid;
+    char  airline[32];
+    char  from[5], to[5], from_city[28], to_city[28];
+    float from_lat, from_lon, to_lat, to_lon;
+} route_t;
+
+typedef struct {
+    char  ssid[33], pass[65];
+    int   radius_km;
+    bool  metric;                /* m, km/h instead of ft, kt */
+    bool  fixed_loc;
+    float lat, lon;
+} config_t;
+
+extern config_t g_cfg;
+
+/* board.c */
+void board_init(void);
+bool board_lock(int timeout_ms);
+void board_unlock(void);
+bool board_button(void);         /* BOOT, true while held */
+
+/* net.c */
+void config_load(void);
+void config_save(void);
+void config_forget_wifi(void);
+bool net_connect(int timeout_ms);
+bool net_connected(void);
+void net_ip(char *out, size_t n);
+void net_portal(void);           /* setup access point; never returns */
+void net_web_start(void);        /* settings page on the home network */
+
+/* flights.c; all blocking */
+bool flights_locate(float *lat, float *lon, int *utc_offset_s);
+int  flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max);
+/* false on a transport problem (try again), true with r->valid otherwise */
+bool flights_route(const flight_t *f, route_t *r);
+
+/* ui.c; call with the board lock held */
+enum { VIEW_RADAR, VIEW_DETAIL, VIEW_CLOCK, VIEW_COUNT };
+void ui_init(void);
+void ui_message(const char *title, const char *text);    /* NULL: back to views */
+void ui_portal(const char *ssid, const char *pass);
+void ui_set_home(float lat, float lon, int utc_offset_s);
+void ui_set_flights(const flight_t *f, int n, int64_t now_us);
+void ui_set_route(const route_t *r);
+void ui_set_online(bool ok);
+void ui_next_view(int dir);
+bool ui_selected(flight_t *out);

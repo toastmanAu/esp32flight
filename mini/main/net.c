@@ -1,0 +1,366 @@
+/* Settings, Wi-Fi, and the phone setup page */
+#include "app.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esp_event.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_random.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
+#include "lwip/sockets.h"
+#include "nvs.h"
+
+static const char *TAG = "net";
+config_t g_cfg;
+static EventGroupHandle_t s_ev;
+static esp_netif_t *s_sta;
+static bool s_want_sta, s_portal;
+static char s_found[12][33];      /* networks for the setup page */
+
+/* ---------- settings ---------- */
+
+void config_load(void)
+{
+    g_cfg = (config_t){ .radius_km = 60 };
+    nvs_handle_t h;
+    if (nvs_open("mini", NVS_READONLY, &h) == ESP_OK) {
+        config_t c;
+        size_t n = sizeof(c);
+        if (nvs_get_blob(h, "cfg", &c, &n) == ESP_OK && n == sizeof(c)) {
+            g_cfg = c;
+        }
+        nvs_close(h);
+    }
+}
+
+void config_save(void)
+{
+    nvs_handle_t h;
+    ESP_ERROR_CHECK(nvs_open("mini", NVS_READWRITE, &h));
+    nvs_set_blob(h, "cfg", &g_cfg, sizeof(g_cfg));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void config_forget_wifi(void)
+{
+    g_cfg.ssid[0] = g_cfg.pass[0] = '\0';
+    config_save();
+}
+
+/* ---------- Wi-Fi ---------- */
+
+static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        xEventGroupClearBits(s_ev, 1);
+        ESP_LOGW(TAG, "disconnected, reason %d", ((wifi_event_sta_disconnected_t *)data)->reason);
+        if (s_want_sta) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_wifi_connect();
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        xEventGroupSetBits(s_ev, 1);
+    }
+}
+
+static void wifi_init(void)
+{
+    if (s_ev != NULL) {
+        return;
+    }
+    s_ev = xEventGroupCreate();
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    s_sta = esp_netif_create_default_wifi_sta();
+    const wifi_init_config_t ic = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&ic));
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL);
+}
+
+bool net_connect(int timeout_ms)
+{
+    wifi_init();
+    wifi_config_t wc = { 0 };
+    memcpy(wc.sta.ssid, g_cfg.ssid, strnlen(g_cfg.ssid, 32));
+    memcpy(wc.sta.password, g_cfg.pass, strnlen(g_cfg.pass, 64));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    s_want_sta = true;
+    esp_wifi_connect();
+    return xEventGroupWaitBits(s_ev, 1, false, true, pdMS_TO_TICKS(timeout_ms)) & 1;
+}
+
+bool net_connected(void)
+{
+    return s_ev != NULL && (xEventGroupGetBits(s_ev) & 1);
+}
+
+void net_ip(char *out, size_t n)
+{
+    esp_netif_ip_info_t ip = { 0 };
+    esp_netif_get_ip_info(s_sta, &ip);
+    snprintf(out, n, IPSTR, IP2STR(&ip.ip));
+}
+
+/* ---------- web page ---------- */
+
+/* HTML-escaped copy, for attribute values */
+static const char *esc(const char *s, char *out, size_t n)
+{
+    size_t k = 0;
+    for (; *s && k + 7 < n; s++) {
+        if (strchr("<>&\"'", *s)) {
+            k += snprintf(out + k, n - k, "&#%d;", *s);
+        } else {
+            out[k++] = *s;
+        }
+    }
+    out[k] = '\0';
+    return out;
+}
+
+static esp_err_t page_get(httpd_req_t *r)
+{
+    char b[420], e[200];
+    httpd_resp_set_type(r, "text/html; charset=utf-8");
+    httpd_resp_sendstr_chunk(r,
+        "<!doctype html><meta name=viewport content='width=device-width'><title>Flight radar</title>"
+        "<style>body{font:17px system-ui;max-width:26em;margin:auto;padding:1em;background:#0b0f1a;color:#eee}"
+        "input,select,button{font:inherit;width:100%;box-sizing:border-box;padding:.6em;margin:.3em 0 1em;"
+        "border-radius:8px;border:1px solid #456;background:#161c2c;color:#eee}button{background:#4a9eff;color:#000}"
+        "small{color:#9ab}</style><h2>Flight radar setup</h2><form method=post action=/save>"
+        "<label>Wi-Fi network (2.4 GHz)<input name=ssid list=n maxlength=32 required value='");
+    /* never send an empty chunk: that ends the page */
+    snprintf(b, sizeof(b), "%s'></label><datalist id=n>", esc(g_cfg.ssid, e, sizeof(e)));
+    httpd_resp_sendstr_chunk(r, b);
+    for (int i = 0; i < 12 && s_found[i][0]; i++) {
+        snprintf(b, sizeof(b), "<option value='%s'>", esc(s_found[i], e, sizeof(e)));
+        httpd_resp_sendstr_chunk(r, b);
+    }
+    snprintf(b, sizeof(b),
+        "</datalist><label>Password<input name=pass type=password maxlength=64 placeholder='%s'></label>"
+        "<label>Radar range, km<input name=radius type=number min=10 max=250 value=%d></label>"
+        "<label>Units<select name=metric><option value=0>feet, knots<option value=1%s>metres, km/h</select></label>",
+        g_cfg.ssid[0] ? "unchanged" : "", g_cfg.radius_km, g_cfg.metric ? " selected" : "");
+    httpd_resp_sendstr_chunk(r, b);
+    char la[16] = "", lo[16] = "";
+    if (g_cfg.fixed_loc) {
+        snprintf(la, sizeof(la), "%.4f", g_cfg.lat);
+        snprintf(lo, sizeof(lo), "%.4f", g_cfg.lon);
+    }
+    snprintf(b, sizeof(b),
+        "<label>Latitude <small>(empty: found from your internet address)</small>"
+        "<input name=lat inputmode=text value='%s'></label><label>Longitude<input name=lon value='%s'></label>"
+        "<button>Save and restart</button></form>", la, lo);
+    httpd_resp_sendstr_chunk(r, b);
+    return httpd_resp_sendstr_chunk(r, NULL);
+}
+
+/* one x-www-form-urlencoded field, decoded */
+static bool field(const char *body, const char *key, char *out, size_t n)
+{
+    size_t kl = strlen(key), k = 0;
+    const char *p = body;
+    while (p != NULL && !(strncmp(p, key, kl) == 0 && p[kl] == '=')) {
+        p = strchr(p, '&');
+        p = p ? p + 1 : NULL;
+    }
+    out[0] = '\0';
+    if (p == NULL) {
+        return false;
+    }
+    for (p += kl + 1; *p && *p != '&' && k + 1 < n; p++) {
+        if (*p == '%' && p[1] && p[2]) {
+            char hx[3] = { p[1], p[2], 0 };
+            out[k++] = (char)strtol(hx, NULL, 16);
+            p += 2;
+        } else {
+            out[k++] = *p == '+' ? ' ' : *p;
+        }
+    }
+    out[k] = '\0';
+    return true;
+}
+
+static void restart_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(1200));
+    esp_restart();
+}
+
+static esp_err_t save_post(httpd_req_t *r)
+{
+    char body[700];
+    int len = 0;
+    if (r->content_len >= sizeof(body)) {
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "too long");
+    }
+    while (len < (int)r->content_len) {
+        int n = httpd_req_recv(r, body + len, r->content_len - len);
+        if (n <= 0) {
+            return ESP_FAIL;
+        }
+        len += n;
+    }
+    body[len] = '\0';
+
+    config_t c = g_cfg;
+    char v[72], w[24];
+    if (!field(body, "ssid", v, sizeof(v)) || v[0] == '\0') {
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "network name missing");
+    }
+    bool same = strcmp(v, c.ssid) == 0;
+    strlcpy(c.ssid, v, sizeof(c.ssid));
+    field(body, "pass", v, sizeof(v));
+    if (v[0] != '\0' || !same) {   /* empty for the same network: keep */
+        strlcpy(c.pass, v, sizeof(c.pass));
+    }
+    if (field(body, "radius", v, sizeof(v))) {
+        int km = atoi(v);
+        c.radius_km = km < 10 ? 10 : km > 250 ? 250 : km;
+    }
+    field(body, "metric", v, sizeof(v));
+    c.metric = v[0] == '1';
+    field(body, "lat", v, sizeof(v));
+    field(body, "lon", w, sizeof(w));
+    c.lat = strtof(v, NULL);
+    c.lon = strtof(w, NULL);
+    c.fixed_loc = v[0] && w[0] && c.lat >= -90 && c.lat <= 90 && c.lon >= -180 && c.lon <= 180;
+    g_cfg = c;
+    config_save();
+    httpd_resp_set_type(r, "text/html");
+    httpd_resp_sendstr(r, "<meta name=viewport content='width=device-width'>"
+                          "<body style='font:20px system-ui;padding:2em'>Saved. The radar is restarting.");
+    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    return ESP_OK;
+}
+
+/* phones probe a known page after joining; a redirect opens the setup */
+static esp_err_t redirect(httpd_req_t *r, httpd_err_code_t err)
+{
+    httpd_resp_set_status(r, "302 Found");
+    httpd_resp_set_hdr(r, "Location", s_portal ? "http://192.168.4.1/" : "/");
+    return httpd_resp_send(r, NULL, 0);
+}
+
+void net_web_start(void)
+{
+    httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
+    hc.stack_size = 5120;
+    hc.max_open_sockets = 3;
+    hc.lru_purge_enable = true;
+    httpd_handle_t s;
+    if (httpd_start(&s, &hc) != ESP_OK) {
+        ESP_LOGE(TAG, "web server failed");
+        return;
+    }
+    const httpd_uri_t g = { .uri = "/", .method = HTTP_GET, .handler = page_get };
+    const httpd_uri_t p = { .uri = "/save", .method = HTTP_POST, .handler = save_post };
+    httpd_register_uri_handler(s, &g);
+    httpd_register_uri_handler(s, &p);
+    httpd_register_err_handler(s, HTTPD_404_NOT_FOUND, redirect);
+}
+
+/* Answers every DNS question with our own address */
+static void dns_task(void *arg)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(53) };
+    bind(s, (struct sockaddr *)&a, sizeof(a));
+    for (;;) {
+        uint8_t q[300];
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        int n = recvfrom(s, q, sizeof(q) - 16, 0, (struct sockaddr *)&from, &fl);
+        if (n < 17 || (q[2] & 0x80)) {
+            continue;
+        }
+        int e = 12;
+        while (e < n && q[e] != 0) {
+            e += q[e] + 1;
+        }
+        e += 5;                          /* end of the first question */
+        if (e > n) {
+            continue;
+        }
+        bool is_a = q[e - 3] == 1;
+        const uint8_t ans[16] = { 0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 168, 4, 1 };
+        q[2] = 0x84;
+        q[3] = 0;
+        memset(q + 6, 0, 6);
+        q[7] = is_a;
+        if (is_a) {
+            memcpy(q + e, ans, sizeof(ans));
+            e += sizeof(ans);
+        }
+        sendto(s, q, e, 0, (struct sockaddr *)&from, fl);
+    }
+}
+
+/* Before the access point is up: a scan leaves its channel for seconds,
+ * which cuts off any phone that is connected. */
+static void scan_networks(void)
+{
+    uint16_t n = 20;
+    wifi_ap_record_t *ap = calloc(n, sizeof(*ap));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    if (ap != NULL && esp_wifi_scan_start(NULL, true) == ESP_OK &&
+        esp_wifi_scan_get_ap_records(&n, ap) == ESP_OK) {
+        int k = 0;
+        for (int i = 0; i < n && k < 12; i++) {
+            bool dup = ap[i].ssid[0] == '\0';
+            for (int m = 0; m < k; m++) {
+                dup |= strcmp(s_found[m], (char *)ap[i].ssid) == 0;
+            }
+            if (!dup) {
+                strlcpy(s_found[k++], (char *)ap[i].ssid, sizeof(s_found[0]));
+            }
+        }
+        ESP_LOGI(TAG, "%d networks found", k);
+    }
+    free(ap);
+    esp_wifi_stop();
+}
+
+void net_portal(void)
+{
+    wifi_init();
+    s_want_sta = false;
+    s_portal = true;
+    esp_wifi_stop();
+    scan_networks();
+    esp_netif_create_default_wifi_ap();
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
+    /* the home network password travels over this link: encrypt it. The
+     * key is new each time and only ever shown on the display. */
+    wifi_config_t wc = { .ap = { .max_connection = 2, .authmode = WIFI_AUTH_WPA2_PSK } };
+    char pass[9];
+    wc.ap.ssid_len = snprintf((char *)wc.ap.ssid, sizeof(wc.ap.ssid), "Radar-%02X%02X", mac[4], mac[5]);
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    snprintf(pass, sizeof(pass), "%08lu", (unsigned long)(esp_random() % 100000000));
+    strlcpy((char *)wc.ap.password, pass, sizeof(wc.ap.password));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wc));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    net_web_start();
+    xTaskCreate(dns_task, "dns", 3072, NULL, 4, NULL);
+    board_lock(-1);
+    ui_portal((char *)wc.ap.ssid, pass);
+    board_unlock();
+    ESP_LOGI(TAG, "setup network %s is up", wc.ap.ssid);
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
+}

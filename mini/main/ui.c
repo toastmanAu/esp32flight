@@ -1,0 +1,467 @@
+/* Three round views: radar, selected flight, clock */
+#include "app.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "esp_timer.h"
+#include "geo_math.h"
+#include "lvgl.h"
+
+LV_FONT_DECLARE(font_pl_14);
+LV_FONT_DECLARE(font_pl_16);
+LV_FONT_DECLARE(font_pl_20);
+
+#define C_BG     lv_color_hex(0x060a14)
+#define C_RING   lv_color_hex(0x1f4a3a)
+#define C_TEXT   lv_color_hex(0xf0f4ff)
+#define C_DIM    lv_color_hex(0x8fa0b8)
+#define C_ACC    lv_color_hex(0x4aa8ff)
+#define C_SEL    lv_color_hex(0xff5a36)
+#define C_MIL    lv_color_hex(0xffd166)
+#define R_MAX    104          /* pixels from centre to the range ring */
+#define HOLD_US  30000000LL   /* a tapped flight stays selected this long */
+
+static flight_t s_f[MAX_FLIGHTS];
+static int s_n, s_view;
+static char s_sel[8];                    /* hex */
+static int64_t s_hold_until;
+static float s_lat, s_lon;
+static int s_off;
+static bool s_online;
+static route_t s_route;
+
+static lv_obj_t *s_views[VIEW_COUNT], *s_msg, *s_msg_t, *s_msg_x, *s_qr;
+static lv_obj_t *s_r_cs, *s_r_info, *s_r_range;
+static lv_obj_t *s_d_arc, *s_d_cs, *s_d_type, *s_d_route, *s_d_city, *s_d_alt, *s_d_gs, *s_d_dist;
+static lv_obj_t *s_c_time, *s_c_date, *s_c_near;
+
+static const flight_t *sel(void)
+{
+    for (int i = 0; i < s_n; i++) {
+        if (strcmp(s_f[i].hex, s_sel) == 0) {
+            return &s_f[i];
+        }
+    }
+    return NULL;
+}
+
+static const char *compass(float d)
+{
+    static const char *const n[] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+    return n[(int)lroundf(d / 45.0f) & 7];
+}
+
+static void fmt_alt(const flight_t *f, char *o, size_t n)
+{
+    const char *a = f->vrate_fpm > 250 ? " " LV_SYMBOL_UP : f->vrate_fpm < -250 ? " " LV_SYMBOL_DOWN : "";
+    if (g_cfg.metric) {
+        snprintf(o, n, "%d m%s", (int)(f->alt_ft * 0.3048f), a);
+    } else {
+        snprintf(o, n, "%d ft%s", f->alt_ft, a);
+    }
+}
+
+/* where the aircraft should be by now, in km east/north of home */
+static void now_km(const flight_t *f, float *e, float *n)
+{
+    float dt = LV_CLAMP(0.0f, (esp_timer_get_time() - f->fix_us) / 1e6f, 40.0f);
+    float go = f->gs_kts * 1.852f * dt / 3600.0f, t = f->track_deg * (float)M_PI / 180.0f;
+    *e = geo_lon_unwrap(s_lon, f->lon) - s_lon;
+    *e = *e * 111.32f * cosf(s_lat * (float)M_PI / 180.0f) + go * sinf(t);
+    *n = (f->lat - s_lat) * 110.57f + go * cosf(t);
+}
+
+static void screen_pos(const flight_t *f, int *x, int *y)
+{
+    float e, n, k = (float)R_MAX / g_cfg.radius_km;
+    now_km(f, &e, &n);
+    *x = 120 + (int)lroundf(e * k);
+    *y = 120 - (int)lroundf(n * k);
+}
+
+static lv_color_t alt_col(const flight_t *f)
+{
+    if (f->military) {
+        return C_MIL;
+    }
+    /* green on the deck, through blue, to violet at cruise */
+    return lv_color_hsv_to_rgb(100 + LV_CLAMP(0, f->alt_ft, 40000) * 190 / 40000, 70, 100);
+}
+
+static void draw_plane(lv_draw_ctx_t *dc, const lv_area_t *o, const flight_t *f, int x, int y, bool s)
+{
+    /* nose, tail, wings (swept), tailplane: forward, right */
+    static const int8_t jet[][4] = { { 8, 0, -7, 0 }, { 2, 0, -3, 8 }, { 2, 0, -3, -8 },
+                                     { -5, 0, -8, 4 }, { -5, 0, -8, -4 } };
+    static const int8_t heli[][4] = { { 4, 0, -9, 0 }, { 6, 6, -6, -6 }, { 6, -6, -6, 6 },
+                                      { -9, 3, -9, -3 }, { 3, 0, 3, 0 } };
+    const int8_t (*g)[4] = f->heli ? heli : jet;
+    float a = f->track_deg * (float)M_PI / 180.0f, sn = sinf(a), cs = cosf(a), k = s ? 1.35f : 1.0f;
+    lv_draw_line_dsc_t d;
+    lv_draw_line_dsc_init(&d);
+    d.color = s ? C_SEL : alt_col(f);
+    d.round_start = d.round_end = 1;
+    for (int i = 0; i < 5; i++) {
+        d.width = i == 0 ? 3 : 2;
+        lv_point_t p[2];
+        for (int j = 0; j < 2; j++) {
+            float fw = g[i][2 * j] * k, rt = g[i][2 * j + 1] * k;
+            p[j].x = o->x1 + x + (int)lroundf(fw * sn + rt * cs);
+            p[j].y = o->y1 + y + (int)lroundf(-fw * cs + rt * sn);
+        }
+        lv_draw_line(dc, &d, &p[0], &p[1]);
+    }
+}
+
+static void radar_draw(lv_event_t *e)
+{
+    lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+    lv_area_t o;
+    lv_obj_get_coords(lv_event_get_target(e), &o);
+    const lv_point_t c = { o.x1 + 120, o.y1 + 120 };
+    lv_draw_arc_dsc_t a;
+    lv_draw_arc_dsc_init(&a);
+    a.color = C_RING;
+    a.width = 1;
+    for (int i = 1; i <= 3; i++) {
+        lv_draw_arc(dc, &a, &c, R_MAX * i / 3, 0, 360);
+    }
+    lv_draw_line_dsc_t l;
+    lv_draw_line_dsc_init(&l);
+    l.color = C_RING;
+    l.width = 1;
+    const lv_point_t h[2] = { { c.x - R_MAX, c.y }, { c.x + R_MAX, c.y } };
+    const lv_point_t v[2] = { { c.x, c.y - R_MAX }, { c.x, c.y + R_MAX } };
+    lv_draw_line(dc, &l, &h[0], &h[1]);
+    lv_draw_line(dc, &l, &v[0], &v[1]);
+    lv_draw_rect_dsc_t r;
+    lv_draw_rect_dsc_init(&r);
+    r.bg_color = C_ACC;
+    r.radius = LV_RADIUS_CIRCLE;
+    const lv_area_t home = { c.x - 3, c.y - 3, c.x + 3, c.y + 3 };
+    lv_draw_rect(dc, &r, &home);
+
+    for (int pass = 0; pass < 2; pass++) {       /* the selected one on top */
+        for (int i = s_n - 1; i >= 0; i--) {
+            bool s = strcmp(s_f[i].hex, s_sel) == 0;
+            int x, y;
+            if (s != (pass == 1)) {
+                continue;
+            }
+            screen_pos(&s_f[i], &x, &y);
+            if ((x - 120) * (x - 120) + (y - 120) * (y - 120) < 122 * 122) {
+                draw_plane(dc, &o, &s_f[i], x, y, s);
+            }
+        }
+    }
+}
+
+static void set(lv_obj_t *l, const char *t)
+{
+    if (strcmp(lv_label_get_text(l), t) != 0) {
+        lv_label_set_text(l, t);
+    }
+}
+
+static void render(void)
+{
+    const flight_t *f = sel();
+    char b[80], a[24];
+    snprintf(b, sizeof(b), "%d km", g_cfg.radius_km);
+    set(s_r_range, s_online ? b : LV_SYMBOL_WARNING " offline");
+    lv_obj_set_style_text_color(s_r_range, s_online ? C_DIM : C_SEL, 0);
+
+    time_t t = time(NULL);
+    if (t > 1700000000) {
+        t += s_off;
+        struct tm tm;
+        gmtime_r(&t, &tm);
+        strftime(b, sizeof(b), "%H:%M", &tm);
+        set(s_c_time, b);
+        strftime(b, sizeof(b), "%a %d %b", &tm);
+        set(s_c_date, b);
+    }
+
+    if (f == NULL) {
+        set(s_r_cs, "");
+        set(s_r_info, "no aircraft");
+        set(s_d_cs, "Clear skies");
+        lv_label_set_text_fmt(s_d_type, "nothing within %d km", g_cfg.radius_km);
+        set(s_d_route, "");
+        set(s_d_city, "");
+        set(s_d_alt, "");
+        set(s_d_gs, "");
+        set(s_d_dist, "");
+        set(s_c_near, "");
+        lv_arc_set_value(s_d_arc, 0);
+        return;
+    }
+    float e, n;
+    now_km(f, &e, &n);
+    float km = sqrtf(e * e + n * n), dir = atan2f(e, n) * 180.0f / (float)M_PI;
+    if (dir < 0) {
+        dir += 360;
+    }
+    const route_t *r = s_route.valid && strcmp(s_route.callsign, f->callsign) == 0 ? &s_route : NULL;
+    const char *al = strcmp(s_route.callsign, f->callsign) == 0 ? s_route.airline : "";
+
+    fmt_alt(f, a, sizeof(a));
+    set(s_r_cs, f->callsign);
+    if (r != NULL) {
+        snprintf(b, sizeof(b), "%s-%s", r->from, r->to);
+    } else {
+        strlcpy(b, a, sizeof(b));
+    }
+    set(s_r_info, b);
+
+    set(s_d_cs, f->callsign);
+    snprintf(b, sizeof(b), "%s%s%s", al, al[0] && f->type[0] ? "  " : "", f->type);
+    set(s_d_type, b);
+    set(s_d_alt, a);
+    snprintf(b, sizeof(b), "%d %s", (int)(f->gs_kts * (g_cfg.metric ? 1.852f : 1)), g_cfg.metric ? "km/h" : "kt");
+    set(s_d_gs, b);
+    snprintf(b, sizeof(b), "%.1f km %s", km, compass(dir));
+    set(s_d_dist, b);
+    if (r != NULL) {
+        snprintf(b, sizeof(b), "%s " LV_SYMBOL_RIGHT " %s", r->from, r->to);
+        set(s_d_route, b);
+        snprintf(b, sizeof(b), "%s\n%s", r->from_city, r->to_city);
+        set(s_d_city, b);
+        lv_arc_set_value(s_d_arc, (int)(100 * geo_progress(r->from_lat, r->from_lon, r->to_lat, r->to_lon,
+                                                           f->lat, f->lon)));
+    } else {
+        set(s_d_route, f->reg);
+        set(s_d_city, f->military ? "military" : f->heli ? "helicopter" : "");
+        lv_arc_set_value(s_d_arc, 0);
+    }
+    snprintf(b, sizeof(b), "%s\n%.0f km %s", f->callsign, km, compass(dir));
+    set(s_c_near, b);
+}
+
+static void show_view(int v)
+{
+    s_view = (v + VIEW_COUNT) % VIEW_COUNT;
+    for (int i = 0; i < VIEW_COUNT; i++) {
+        (i == s_view ? lv_obj_clear_flag : lv_obj_add_flag)(s_views[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    render();
+}
+
+void ui_next_view(int dir)
+{
+    show_view(s_view + dir);
+}
+
+static void select_idx(int i)
+{
+    strlcpy(s_sel, s_f[i].hex, sizeof(s_sel));
+    s_hold_until = esp_timer_get_time() + HOLD_US;
+    render();
+    lv_obj_invalidate(s_views[s_view]);
+}
+
+static void gesture_cb(lv_event_t *e)
+{
+    lv_dir_t d = lv_indev_get_gesture_dir(lv_indev_get_act());
+    if (d == LV_DIR_LEFT || d == LV_DIR_RIGHT) {
+        lv_indev_wait_release(lv_indev_get_act());
+        ui_next_view(d == LV_DIR_LEFT ? 1 : -1);
+    }
+}
+
+static void click_cb(lv_event_t *e)
+{
+    if (s_n == 0) {
+        return;
+    }
+    if (s_view == VIEW_RADAR) {
+        lv_point_t p;
+        lv_indev_get_point(lv_indev_get_act(), &p);
+        int best = -1, bd = 30 * 30;
+        for (int i = 0; i < s_n; i++) {
+            int x, y;
+            screen_pos(&s_f[i], &x, &y);
+            int d = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y);
+            if (d < bd) {
+                bd = d;
+                best = i;
+            }
+        }
+        if (best >= 0) {
+            select_idx(best);
+        }
+    } else if (s_view == VIEW_DETAIL) {          /* next nearest */
+        const flight_t *f = sel();
+        select_idx(f == NULL ? 0 : (int)(f - s_f + 1) % s_n);
+    } else {
+        show_view(VIEW_RADAR);
+    }
+}
+
+static void tick_cb(lv_timer_t *t)
+{
+    if (s_view == VIEW_RADAR && s_n > 0) {
+        lv_obj_invalidate(s_views[VIEW_RADAR]);
+    }
+    render();
+}
+
+static lv_obj_t *lbl(lv_obj_t *p, const lv_font_t *f, lv_color_t c, int y, int w)
+{
+    lv_obj_t *l = lv_label_create(p);
+    lv_obj_set_style_text_font(l, f, 0);
+    lv_obj_set_style_text_color(l, c, 0);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(l, w, lv_font_get_line_height(f));
+    lv_label_set_text(l, "");
+    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
+    return l;
+}
+
+static lv_obj_t *page(void)
+{
+    lv_obj_t *o = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(o);
+    lv_obj_set_size(o, 240, 240);
+    lv_obj_set_style_bg_color(o, C_BG, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    return o;
+}
+
+static void pill(lv_obj_t *l)
+{
+    lv_obj_set_style_bg_color(l, C_BG, 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_60, 0);
+}
+
+void ui_init(void)
+{
+    lv_obj_set_style_bg_color(lv_scr_act(), C_BG, 0);
+    lv_obj_clear_flag(lv_scr_act(), LV_OBJ_FLAG_SCROLLABLE);
+    for (int i = 0; i < VIEW_COUNT; i++) {
+        s_views[i] = page();
+        lv_obj_add_flag(s_views[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_views[i], gesture_cb, LV_EVENT_GESTURE, NULL);
+        lv_obj_add_event_cb(s_views[i], click_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    }
+    lv_obj_t *p = s_views[VIEW_RADAR];
+    lv_obj_add_event_cb(p, radar_draw, LV_EVENT_DRAW_MAIN_END, NULL);
+    s_r_range = lbl(p, &lv_font_montserrat_12, C_DIM, 18, 80);
+    s_r_cs = lbl(p, &font_pl_16, C_TEXT, 184, 110);
+    s_r_info = lbl(p, &font_pl_14, C_DIM, 204, 90);
+    pill(s_r_cs);
+    pill(s_r_info);
+
+    p = s_views[VIEW_DETAIL];
+    s_d_arc = lv_arc_create(p);
+    lv_obj_remove_style(s_d_arc, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(s_d_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(s_d_arc, 234, 234);
+    lv_obj_center(s_d_arc);
+    lv_arc_set_bg_angles(s_d_arc, 135, 45);
+    lv_arc_set_range(s_d_arc, 0, 100);
+    lv_obj_set_style_arc_width(s_d_arc, 6, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_d_arc, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_d_arc, lv_color_hex(0x1a2438), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_d_arc, C_ACC, LV_PART_INDICATOR);
+    s_d_cs = lbl(p, &lv_font_montserrat_24, C_TEXT, 24, 150);
+    s_d_type = lbl(p, &font_pl_14, C_DIM, 52, 180);
+    s_d_route = lbl(p, &lv_font_montserrat_28, C_ACC, 74, 200);
+    s_d_city = lbl(p, &font_pl_14, C_TEXT, 107, 200);
+    lv_obj_set_height(s_d_city, 2 * lv_font_get_line_height(&font_pl_14));
+    s_d_alt = lbl(p, &font_pl_16, C_TEXT, 148, 100);
+    lv_obj_align(s_d_alt, LV_ALIGN_TOP_MID, -48, 148);
+    s_d_gs = lbl(p, &font_pl_16, C_TEXT, 148, 90);
+    lv_obj_align(s_d_gs, LV_ALIGN_TOP_MID, 50, 148);
+    s_d_dist = lbl(p, &font_pl_20, C_SEL, 176, 150);
+
+    p = s_views[VIEW_CLOCK];
+    s_c_date = lbl(p, &font_pl_16, C_DIM, 48, 160);
+    s_c_time = lbl(p, &lv_font_montserrat_44, C_TEXT, 76, 200);
+    set(s_c_time, "--:--");
+    s_c_near = lbl(p, &font_pl_20, C_ACC, 142, 180);
+    lv_obj_set_height(s_c_near, 2 * lv_font_get_line_height(&font_pl_20));
+
+    s_msg = page();
+    s_msg_t = lbl(s_msg, &font_pl_20, C_ACC, 78, 200);
+    s_msg_x = lbl(s_msg, &font_pl_16, C_TEXT, 110, 200);
+    lv_obj_set_height(s_msg_x, 4 * lv_font_get_line_height(&font_pl_16));
+    ui_message("Flight radar", "Starting");
+    lv_timer_create(tick_cb, 1000, NULL);
+}
+
+void ui_message(const char *title, const char *text)
+{
+    if (title == NULL) {
+        lv_obj_add_flag(s_msg, LV_OBJ_FLAG_HIDDEN);
+        show_view(s_view);
+        return;
+    }
+    set(s_msg_t, title);
+    set(s_msg_x, text);
+    lv_obj_clear_flag(s_msg, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_msg);
+}
+
+void ui_portal(const char *ssid, const char *pass)
+{
+    char b[80];
+    ui_message("", "");
+    snprintf(b, sizeof(b), "WIFI:T:WPA;S:%s;P:%s;;", ssid, pass);
+    s_qr = lv_qrcode_create(s_msg, 116, lv_color_black(), lv_color_white());
+    lv_qrcode_update(s_qr, b, strlen(b));
+    lv_obj_set_style_border_color(s_qr, lv_color_white(), 0);
+    lv_obj_set_style_border_width(s_qr, 6, 0);
+    lv_obj_align(s_qr, LV_ALIGN_TOP_MID, 0, 46);
+    lv_obj_align(s_msg_t, LV_ALIGN_TOP_MID, 0, 18);
+    set(s_msg_t, "Scan me");
+    snprintf(b, sizeof(b), "%s\n%s", ssid, pass);
+    lv_obj_align(s_msg_x, LV_ALIGN_TOP_MID, 0, 180);
+    lv_obj_set_height(s_msg_x, 2 * lv_font_get_line_height(&font_pl_16));
+    set(s_msg_x, b);
+}
+
+void ui_set_home(float lat, float lon, int utc_offset_s)
+{
+    s_lat = lat;
+    s_lon = lon;
+    s_off = utc_offset_s;
+}
+
+void ui_set_flights(const flight_t *f, int n, int64_t now_us)
+{
+    memcpy(s_f, f, sizeof(*f) * n);
+    s_n = n;
+    /* follow the nearest one, unless someone picked another */
+    if (n > 0 && (sel() == NULL || now_us > s_hold_until)) {
+        strlcpy(s_sel, s_f[0].hex, sizeof(s_sel));
+    }
+    render();
+    lv_obj_invalidate(s_views[VIEW_RADAR]);
+}
+
+void ui_set_route(const route_t *r)
+{
+    s_route = *r;
+    render();
+}
+
+void ui_set_online(bool ok)
+{
+    s_online = ok;
+    render();
+}
+
+bool ui_selected(flight_t *out)
+{
+    const flight_t *f = sel();
+    if (f != NULL) {
+        *out = *f;
+    }
+    return f != NULL;
+}
