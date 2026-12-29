@@ -41,6 +41,10 @@ extern "C" {
 /* Sunton 4827S043: 4.3" 480x272 (UI renders the 800x480 design downscaled) */
 #define LVGL_PORT_H_RES             (480)
 #define LVGL_PORT_V_RES             (272)
+#elif CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* LilyGO T-Display-S3-Long: 640x180 landscape over the portrait QSPI panel */
+#define LVGL_PORT_H_RES             (640)
+#define LVGL_PORT_V_RES             (180)
 #else
 #define LVGL_PORT_H_RES             (800)
 #define LVGL_PORT_V_RES             (480)

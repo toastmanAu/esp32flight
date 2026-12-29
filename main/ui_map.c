@@ -46,8 +46,14 @@ LV_IMG_DECLARE(img_drone);
 /* Map fills the canvas minus the 56px header and 24px footer strip; on the
  * 800x480 device this is the original 800x400. */
 #define MAP_W      LV_HOR_RES
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* 180 px tall: the map gets all of it, texts float on top */
+#define MAP_H      LV_VER_RES
+#define MAP_Y      0
+#else
 #define MAP_H      (LV_VER_RES - UISY(80))
 #define MAP_Y      UISY(56)
+#endif
 /* Tiles compose in the 800-wide design space on bigger S3 panels and LVGL
  * zooms the bitmap (as the radar and the screensaver do): the canvas is
  * borrowed from the screensaver, which renders at that size too. */
@@ -471,6 +477,17 @@ static void pan_gesture_cb(lv_event_t *e)
     spawn_tiles();
 }
 
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+static void float_label(lv_obj_t *l)
+{
+    lv_obj_set_style_bg_color(l, COL_BG, 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_70, 0);
+    lv_obj_set_style_radius(l, 4, 0);
+    lv_obj_set_style_pad_hor(l, 6, 0);
+    lv_obj_set_style_pad_ver(l, 2, 0);
+}
+#endif
+
 static void build_content(void)
 {
     const aircraft_t *ac = &s_ac;
@@ -499,6 +516,10 @@ static void build_content(void)
     lv_obj_set_style_text_color(tl, COL_TEXT, 0);
     lv_label_set_text(tl, title);
     lv_obj_set_pos(tl, UISX(16), UISY(12));
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_set_pos(tl, 6, 6);
+    float_label(tl);
+#endif
 
     lv_obj_t *btn_close = lv_btn_create(s_overlay);
     lv_obj_set_size(btn_close, UISX(52), UISY(40));
@@ -593,6 +614,12 @@ static void build_content(void)
     lv_obj_set_style_text_font(s_footer_lbl, UIFONT(&font_pl_16, &font_pl_10), 0);
     lv_obj_set_style_text_color(s_footer_lbl, COL_DIM, 0);
     lv_obj_align(s_footer_lbl, LV_ALIGN_BOTTOM_LEFT, UISX(16), -UISY(6));
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_align(s_footer_lbl, LV_ALIGN_BOTTOM_LEFT, 6, -6);
+    float_label(s_footer_lbl);
+    lv_obj_move_foreground(tl);
+    lv_obj_move_foreground(btn_close);
+#endif
     refresh_footer();
 
     /* on-map controls last, so nothing paints over them */

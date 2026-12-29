@@ -31,8 +31,15 @@
 
 #define UISX(v) ((lv_coord_t)(LV_HOR_RES < UI_DESIGN_W \
         ? (int32_t)(v) * LV_HOR_RES / UI_DESIGN_W : (int32_t)(v)))
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* The 640x180 strip is far from the design's aspect ratio: keep the
+ * horizontal factor on both axes and let the settings pages scroll. The
+ * main screens have their own layout (ui_long.c). */
+#define UISY(v) UISX(v)
+#else
 #define UISY(v) ((lv_coord_t)(LV_VER_RES < UI_DESIGN_H \
         ? (int32_t)(v) * LV_VER_RES / UI_DESIGN_H : (int32_t)(v)))
+#endif
 
 /* lv_img zoom values (256 = 1.0). Default-pivot zooms render around the
  * widget center and keep the nominal box, so centering offsets that pair
@@ -40,7 +47,18 @@
 #define UIZOOM(z) ((uint16_t)(LV_HOR_RES < UI_DESIGN_W \
         ? (uint32_t)(z) * LV_HOR_RES / UI_DESIGN_W : (uint32_t)(z)))
 
-#if !defined(ESP_PLATFORM) || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043 || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043R
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* ~195 dpi: the 480x272 tiers would be unreadable, one step down fits */
+#include "fonts.h"
+static inline const lv_font_t *ui_font_long(const lv_font_t *big)
+{
+    if (big == &font_pl_20 || big == &lv_font_montserrat_24) return &font_pl_16;
+    if (big == &font_pl_16) return &font_pl_14;
+    if (big == &font_pl_14) return &font_pl_12;
+    return big;
+}
+#define UIFONT(big, small) ui_font_long(big)
+#elif !defined(ESP_PLATFORM) || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043 || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043R
 #define UIFONT(big, small) (UI_DOWNSCALE ? (small) : (big))
 #else
 #define UIFONT(big, small) (big)

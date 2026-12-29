@@ -237,7 +237,22 @@ menu "Example Configuration"
                     the 4 MB class (sdkconfig.board.4mb): single factory
                     app slot, no OTA (update via the web flasher), and a
                     logo-less asset set - logos are fetched on demand.
+
+            config CANFLIGHT_BOARD_TDISPLAY_LONG
+                bool "LilyGO T-Display-S3-Long (3.4 inch, 640x180, QSPI)"
+                help
+                    180x640 AXS15231B bar display on QSPI, ESP32-S3R8 with
+                    16 MB flash. The UI runs landscape at 640x180 with its
+                    own layout (ui_long.c). Both touch revisions (AXS15231B
+                    built-in and CST3530) are detected at boot.
         endchoice
+
+        config CANFLIGHT_TDLONG_FLIP
+            bool "T-Display-S3-Long: rotate the picture by 180 degrees"
+            depends on CANFLIGHT_BOARD_TDISPLAY_LONG
+            default n
+            help
+                Put the USB connector on the other side.
 
         config CANFLIGHT_JC10_PANEL_V2
             bool "JC8012P4A1: panel revision V2 (rear-case batch 2628+)"

@@ -44,7 +44,13 @@ void settings_load(void)
     s_settings.brightness_ctl = false;
     s_settings.brightness = 100;
     s_settings.clock_12h = false;
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    /* the BOOT button is on the case edge: views, long press = screen */
+    strlcpy(s_settings.input_map, "g0s=next_view;g0l=screen_toggle",
+            sizeof(s_settings.input_map));
+#else
     s_settings.input_map[0] = '\0';
+#endif
     s_settings.map_light = false;
     s_settings.local_adsb_use = true;
     s_settings.temp_f = false;

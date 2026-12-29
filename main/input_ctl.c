@@ -71,6 +71,9 @@ static bool gpio_pin_allowed(int pin)
     if (strstr(b, "JC8048W550") != NULL) {
         return pin == 17 || pin == 18;   /* broken out on the Guition header */
     }
+    if (strstr(b, "T-Display-S3-Long") != NULL) {
+        return pin == 0;   /* BOOT button; a plain input once running */
+    }
 #endif
     (void)pin;
     return false;

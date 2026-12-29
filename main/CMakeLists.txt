@@ -9,12 +9,20 @@ elseif(IDF_TARGET STREQUAL "esp32p4")
 else()
     set(BOARD_PORT_SRC "waveshare_rgb_lcd_port.c")
 endif()
+set(LVGL_PORT_SRC "lvgl_port.c")
+set(UI_SRC "ui.c")
+if(CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG)
+    # 640x180 QSPI strip: own panel/LVGL port and own main-screen layout
+    set(BOARD_PORT_SRC "tdlong_port.c")
+    set(LVGL_PORT_SRC "")
+    set(UI_SRC "ui_long.c")
+endif()
 
 idf_component_register(
     SRCS
         "main.c"
         "${BOARD_PORT_SRC}"
-        "lvgl_port.c"
+        ${LVGL_PORT_SRC}
         "geo_math.c"
         "http_util.c"
         "wifi_mgr.c"
@@ -61,7 +69,7 @@ idf_component_register(
         "trails.c"
         "tz.c"
         "weather.c"
-        "ui.c"
+        ${UI_SRC}
         "ui_settings.c"
         "ui_map.c"
         "ui_photo.c"

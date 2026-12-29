@@ -169,9 +169,19 @@ static void photo_task(void *arg)
                 s_photo_dsc.data = s_photo_buf;
                 s_photo_dsc.data_size = (uint32_t)w * h * 2;
                 lv_img_set_src(s_img, &s_photo_dsc);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+                /* picture left at full height, texts beside it */
+                lv_img_set_size_mode(s_img, LV_IMG_SIZE_MODE_REAL);
+                lv_img_set_pivot(s_img, 0, 0);
+                lv_img_set_antialias(s_img, true);
+                int z = LV_MIN(256 * LV_VER_RES / h, 256 * 440 / w);
+                lv_img_set_zoom(s_img, (uint16_t)LV_MIN(z, 512));
+                lv_obj_align(s_img, LV_ALIGN_LEFT_MID, 0, 0);
+#else
                 if (w <= 390 && h <= 200) {
                     lv_img_set_zoom(s_img, 512);   /* tiny thumbnail: 2x */
                 }
+#endif
                 lv_obj_clear_flag(s_img, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_add_flag(s_msg, LV_OBJ_FLAG_HIDDEN);
                 lv_label_set_text(s_credit, credit);
@@ -235,6 +245,16 @@ void ui_photo_open(const char *hex, const char *callsign)
     lv_obj_set_style_text_color(s_credit, COL_DIM, 0);
     lv_label_set_text(s_credit, "");
     lv_obj_align(s_credit, LV_ALIGN_BOTTOM_LEFT, UISX(16), -UISY(8));
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_set_style_pad_all(s_overlay, 0, 0);
+    lv_obj_set_pos(title, 452, 52);
+    lv_obj_set_width(title, 182);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_credit, 182);
+    lv_label_set_long_mode(s_credit, LV_LABEL_LONG_WRAP);
+    lv_obj_align(s_credit, LV_ALIGN_BOTTOM_LEFT, 452, -8);
+    lv_obj_align(s_msg, LV_ALIGN_CENTER, -100, 0);
+#endif
 
     photo_req_t *req = malloc(sizeof(photo_req_t));
     if (req != NULL) {

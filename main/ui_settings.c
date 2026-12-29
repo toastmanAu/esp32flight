@@ -78,8 +78,69 @@ static bool s_geo_busy;
 static geocode_result_t s_geo_results[MAX_GEO_RESULTS];
 static int s_geo_count;
 
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* The keyboard takes nearly the whole 180 px, field included: typing goes
+ * to a copy of the field shown above the keys and is mirrored back. */
+#define KB_ECHO_H 38
+static lv_obj_t *s_kb_echo, *s_kb_src;
+
+static void kb_echo_cb(lv_event_t *e)
+{
+    if (s_kb_src != NULL) {
+        lv_textarea_set_text(s_kb_src, lv_textarea_get_text(lv_event_get_target(e)));
+    }
+}
+
+/* Holding a key types it once; only backspace repeats */
+static void kb_no_repeat(void)
+{
+    lv_btnmatrix_set_btn_ctrl_all(s_kb, LV_BTNMATRIX_CTRL_NO_REPEAT);
+    const char **map = lv_btnmatrix_get_map(s_kb);
+    uint16_t id = 0;
+    for (int i = 0; map[i][0] != '\0'; i++) {
+        if (strcmp(map[i], LV_SYMBOL_BACKSPACE) == 0) {
+            lv_btnmatrix_clear_btn_ctrl(s_kb, id, LV_BTNMATRIX_CTRL_NO_REPEAT);
+        }
+        id += strcmp(map[i], "\n") != 0;
+    }
+}
+
+static void kb_mode_cb(lv_event_t *e)
+{
+    /* a mode key has just reloaded the key flags */
+    kb_no_repeat();
+}
+
+static void kb_echo_open(lv_obj_t *ta)
+{
+    s_kb_src = NULL;   /* no mirroring while the copy is being filled */
+    lv_textarea_set_password_mode(s_kb_echo, lv_textarea_get_password_mode(ta));
+    lv_textarea_set_max_length(s_kb_echo, lv_textarea_get_max_length(ta));
+    lv_textarea_set_text(s_kb_echo, lv_textarea_get_text(ta));
+    s_kb_src = ta;
+    lv_obj_clear_flag(s_kb_echo, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_kb_echo);
+    lv_keyboard_set_textarea(s_kb, s_kb_echo);
+    kb_no_repeat();
+}
+
+static void kb_echo_close(void)
+{
+    s_kb_src = NULL;
+    lv_obj_add_flag(s_kb_echo, LV_OBJ_FLAG_HIDDEN);
+}
+#endif
+
 static void close_overlay(void)
 {
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    if (s_kb_echo != NULL) {
+        s_kb_src = NULL;
+        lv_keyboard_set_textarea(s_kb, NULL);
+        lv_obj_del(s_kb_echo);
+        s_kb_echo = NULL;
+    }
+#endif
     if (s_kb != NULL) {
         lv_obj_del(s_kb);
         s_kb = NULL;
@@ -100,25 +161,45 @@ static void kb_event_cb(lv_event_t *e)
     if (lv_event_get_code(e) == LV_EVENT_READY || lv_event_get_code(e) == LV_EVENT_CANCEL) {
         lv_keyboard_set_textarea(s_kb, NULL);
         lv_obj_add_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+        kb_echo_close();
+#endif
     }
 }
 
 static void ta_focus_cb(lv_event_t *e)
 {
     lv_obj_t *ta = lv_event_get_target(e);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    if (lv_obj_has_state(ta, LV_STATE_DISABLED)) {
+        return;
+    }
+#endif
     bool numeric = (ta == s_ta_lat || ta == s_ta_lon || ta == s_ta_amb_idle ||
                     ta == s_ta_night_from || ta == s_ta_night_to ||
                     ta == s_ta_amb_from || ta == s_ta_amb_to ||
                     ta == s_ta_view_from || ta == s_ta_view_to || ta == s_ta_view_elev ||
                     ta == s_ta_fa_limit);
     lv_keyboard_set_mode(s_kb, numeric ? LV_KEYBOARD_MODE_NUMBER : LV_KEYBOARD_MODE_TEXT_LOWER);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    kb_echo_open(ta);
+#else
     lv_keyboard_set_textarea(s_kb, ta);
+#endif
     lv_obj_clear_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_kb);
 }
 
 static void ta_defocus_cb(lv_event_t *e)
 {
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    if (s_kb != NULL && s_kb_src != NULL && s_kb_src == lv_event_get_target(e)) {
+        kb_echo_close();
+        lv_keyboard_set_textarea(s_kb, NULL);
+        lv_obj_add_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
+    }
+    return;
+#endif
     if (s_kb != NULL && lv_keyboard_get_textarea(s_kb) == lv_event_get_target(e)) {
         lv_keyboard_set_textarea(s_kb, NULL);
         lv_obj_add_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
@@ -547,6 +628,11 @@ static lv_obj_t *add_textarea(lv_obj_t *parent, int x, int y, int w, const char 
     lv_obj_set_style_border_color(ta, COL_DIM, 0);
     lv_obj_add_event_cb(ta, ta_focus_cb, LV_EVENT_FOCUSED, NULL);
     lv_obj_add_event_cb(ta, ta_defocus_cb, LV_EVENT_DEFOCUSED, NULL);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_set_style_pad_ver(ta, 7, 0);
+    /* a field that kept the focus sends no second FOCUSED */
+    lv_obj_add_event_cb(ta, ta_focus_cb, LV_EVENT_CLICKED, NULL);
+#endif
 #ifdef APKFLIGHT
     /* long-press pastes the clipboard: 32-char API keys beg for it */
     lv_obj_add_event_cb(ta, ta_paste_cb, LV_EVENT_LONG_PRESSED, NULL);
@@ -574,6 +660,9 @@ static lv_obj_t *add_dropdown(lv_obj_t *parent, int x, int y, int w, lv_event_cb
     lv_obj_t *dd = lv_dropdown_create(parent);
     lv_obj_set_pos(dd, UISX(x), UISY(y));
     lv_obj_set_size(dd, UISX(w), UISY(44));
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_set_style_pad_ver(dd, 7, 0);
+#endif
     lv_dropdown_set_options(dd, "");
     lv_obj_set_style_bg_color(dd, COL_PANEL, 0);
     lv_obj_set_style_text_color(dd, COL_TEXT, 0);
@@ -684,7 +773,7 @@ void ui_settings_open(void)
     lv_label_set_text_fmt(title, LV_SYMBOL_SETTINGS " %s", L()->settings_title);
     lv_obj_set_pos(title, UISX(14), UISY(12));
 
-    if (ui_update_available()) {
+    if (ui_update_available() && LV_VER_RES > 200) {
         lv_obj_t *up = lv_label_create(s_overlay);
         lv_obj_set_style_text_font(up, UIFONT(&font_pl_14, &font_pl_8), 0);
         lv_obj_set_style_text_color(up, lv_color_hex(0xffd166), 0);
@@ -699,6 +788,9 @@ void ui_settings_open(void)
      * helper would UISX() the whole mixed expression) */
     lv_obj_t *hbtn = add_button(s_overlay, 0, 6, 150, 38, buf, save_cb, COL_ACCENT);
     lv_obj_set_x(hbtn, LV_HOR_RES - UISX(230));
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_t *hsave = hbtn;
+#endif
     hbtn = add_button(s_overlay, 0, 6, 54, 38, LV_SYMBOL_CLOSE, close_cb, COL_PANEL);
     lv_obj_set_x(hbtn, LV_HOR_RES - UISX(66));
 
@@ -708,6 +800,18 @@ void ui_settings_open(void)
     lv_obj_set_pos(tv, 0, UISY(50));
     lv_obj_set_style_bg_color(tv, COL_BG, 0);
     lv_obj_t *bar = lv_tabview_get_tab_btns(tv);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    /* one header row: tabs left, save and close right, no title */
+    lv_obj_add_flag(title, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_size(tv, LV_HOR_RES, LV_VER_RES);
+    lv_obj_set_pos(tv, 0, 0);
+    lv_obj_set_width(bar, LV_HOR_RES - UISX(236));
+    lv_obj_set_style_pad_hor(bar, 0, 0);
+    lv_obj_set_y(hbtn, 2);
+    lv_obj_move_foreground(hsave);
+    lv_obj_set_y(hsave, 2);
+    lv_obj_move_foreground(hbtn);
+#endif
     lv_obj_set_style_bg_color(bar, COL_PANEL, 0);
     lv_obj_set_style_text_color(bar, COL_TEXT, 0);
     lv_obj_set_style_text_font(bar, UIFONT(&font_pl_16, &font_pl_10), 0);
@@ -1006,8 +1110,27 @@ void ui_settings_open(void)
     /* keyboard on the top layer */
     s_kb = lv_keyboard_create(lv_layer_top());
     lv_obj_set_size(s_kb, LV_HOR_RES, UISY(210));
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_set_height(s_kb, LV_VER_RES - KB_ECHO_H);
+    lv_obj_set_style_pad_all(s_kb, 3, 0);
+    lv_obj_set_style_pad_gap(s_kb, 3, 0);
+    s_kb_echo = add_textarea(lv_layer_top(), 0, 0, 800, "", false);
+    lv_obj_remove_event_cb(s_kb_echo, ta_focus_cb);
+    lv_obj_remove_event_cb(s_kb_echo, ta_focus_cb);
+    lv_obj_remove_event_cb(s_kb_echo, ta_defocus_cb);
+    lv_obj_set_height(s_kb_echo, KB_ECHO_H);
+    lv_obj_set_style_pad_ver(s_kb_echo, 8, 0);
+    lv_obj_set_style_radius(s_kb_echo, 0, 0);
+    lv_obj_clear_flag(s_kb_echo, LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_add_state(s_kb_echo, LV_STATE_FOCUSED);   /* shows the cursor */
+    lv_obj_add_event_cb(s_kb_echo, kb_echo_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_flag(s_kb_echo, LV_OBJ_FLAG_HIDDEN);
+#endif
     lv_obj_align(s_kb, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_add_flag(s_kb, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(s_kb, kb_event_cb, LV_EVENT_ALL, NULL);
     lv_keyboard_set_map(s_kb, LV_KEYBOARD_MODE_SPECIAL, k_kb_spec, k_kb_spec_ctrl);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    lv_obj_add_event_cb(s_kb, kb_mode_cb, LV_EVENT_VALUE_CHANGED, NULL);
+#endif
 }
