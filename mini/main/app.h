@@ -65,6 +65,6 @@ void ui_portal(const char *ssid, const char *pass);
 void ui_set_home(float lat, float lon, int utc_offset_s);
 void ui_set_flights(const flight_t *f, int n, int64_t now_us);
 void ui_set_route(const route_t *r);
-void ui_set_online(bool ok);
+void ui_set_status(const char *problem);                  /* NULL: all well */
 void ui_next_view(int dir);
 bool ui_selected(flight_t *out);

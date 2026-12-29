@@ -210,36 +210,44 @@ static void parse_chunk(const char *d, int n, void *ctx)
     }
 }
 
+/* adsb.fi takes a request a second. adsb.lol gives 500 a day per address,
+ * so it only stands in, and no more than every 3 minutes. A source that
+ * refuses us is left alone for a while. */
 int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
 {
-    static const char *const src[] = {
-        "https://api.adsb.lol/v2/point/%.3f/%.3f/%d",
-        "https://api.airplanes.live/v2/point/%.3f/%.3f/%d",
+    static const struct { const char *url; int every_s; } src[] = {
+        { "https://opendata.adsb.fi/api/v3/lat/%.3f/lon/%.3f/dist/%d", 0 },
+        { "https://api.adsb.lol/v2/point/%.3f/%.3f/%d", 180 },
     };
-    static int cur;
-    static esp_http_client_handle_t conn;    /* to src[cur] */
+    static int64_t due[2];
+    static esp_http_client_handle_t conn;    /* to src[0] */
     parser_t *p = malloc(sizeof(*p));
     if (p == NULL) {
         return -1;
     }
     int res = -1;
     for (int t = 0; t < 2 && res < 0; t++) {
+        int64_t t0 = esp_timer_get_time();
+        if (t0 < due[t]) {
+            continue;
+        }
         memset(p, 0, sizeof(*p));
         p->out = out;
         p->max = max;
         p->lat = lat;
         p->lon = lon;
         char url[96];
-        snprintf(url, sizeof(url), src[cur], lat, lon, (int)ceilf(radius_km / 1.852f));
-        int64_t t0 = esp_timer_get_time();
-        int st = http_stream(url, parse_chunk, p, &conn);
-        ESP_LOGI(TAG, "source %d: http %d, %d airborne, %d ms", cur, st, p->seen,
+        snprintf(url, sizeof(url), src[t].url, lat, lon, (int)ceilf(radius_km / 1.852f));
+        int st = http_stream(url, parse_chunk, p, t == 0 ? &conn : NULL);
+        ESP_LOGI(TAG, "source %d: http %d, %d airborne, %d ms", t, st, p->seen,
                  (int)((esp_timer_get_time() - t0) / 1000));
+        int wait_s = src[t].every_s;
         if (st == 200 && p->depth == 0) {
             res = p->n;
-        } else {
-            cur ^= 1;
+        } else if (st >= 400 && st < 500) {
+            wait_s = 900;
         }
+        due[t] = t0 + wait_s * 1000000LL;
     }
     free(p);
     return res;

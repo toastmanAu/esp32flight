@@ -132,7 +132,7 @@ static const char *esc(const char *s, char *out, size_t n)
 
 static esp_err_t page_get(httpd_req_t *r)
 {
-    char b[420], e[200];
+    char b[520], e[200];
     httpd_resp_set_type(r, "text/html; charset=utf-8");
     httpd_resp_sendstr_chunk(r,
         "<!doctype html><meta name=viewport content='width=device-width'><title>Flight radar</title>"
@@ -162,7 +162,8 @@ static esp_err_t page_get(httpd_req_t *r)
     snprintf(b, sizeof(b),
         "<label>Latitude <small>(empty: found from your internet address)</small>"
         "<input name=lat inputmode=text value='%s'></label><label>Longitude<input name=lon value='%s'></label>"
-        "<button>Save and restart</button></form>", la, lo);
+        "<button>Save and restart</button></form><small>Flight data: <a href=https://adsb.fi>adsb.fi</a>, "
+        "<a href=https://adsb.lol>adsb.lol</a></small>", la, lo);
     httpd_resp_sendstr_chunk(r, b);
     return httpd_resp_sendstr_chunk(r, NULL);
 }

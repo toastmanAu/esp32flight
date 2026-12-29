@@ -69,7 +69,7 @@ static void data_task(void *arg)
     ui_message(NULL, NULL);
     board_unlock();
 
-    int64_t next = 0, route_retry = 0;
+    int64_t next = 0, route_retry = 0, last_ok = INT64_MIN / 2;
     for (;;) {
         int64_t now = esp_timer_get_time();
         flight_t sel;
@@ -77,9 +77,12 @@ static void data_task(void *arg)
             int n = flights_fetch(lat, lon, g_cfg.radius_km, list, MAX_FLIGHTS);
             board_lock(-1);
             if (n >= 0) {
-                ui_set_flights(list, n, esp_timer_get_time());
+                last_ok = esp_timer_get_time();
+                ui_set_flights(list, n, last_ok);
             }
-            ui_set_online(n >= 0);
+            /* the stand-in source answers only every 3 minutes */
+            ui_set_status(!net_connected() ? "offline" :
+                          esp_timer_get_time() - last_ok > 200 * 1000000LL ? "no data" : NULL);
             board_unlock();
             next = esp_timer_get_time() + (n >= 0 ? 10 : 20) * 1000000LL;
             ESP_LOGI(TAG, "heap free %u, lowest %u, largest block %u",

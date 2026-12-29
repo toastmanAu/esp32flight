@@ -29,7 +29,7 @@ static char s_sel[8];                    /* hex */
 static int64_t s_hold_until;
 static float s_lat, s_lon;
 static int s_off;
-static bool s_online;
+static const char *s_problem = "offline";
 static route_t s_route;
 
 static lv_obj_t *s_views[VIEW_COUNT], *s_msg, *s_msg_t, *s_msg_x, *s_qr;
@@ -170,8 +170,11 @@ static void render(void)
     const flight_t *f = sel();
     char b[80], a[24];
     snprintf(b, sizeof(b), "%d km", g_cfg.radius_km);
-    set(s_r_range, s_online ? b : LV_SYMBOL_WARNING " offline");
-    lv_obj_set_style_text_color(s_r_range, s_online ? C_DIM : C_SEL, 0);
+    if (s_problem != NULL) {
+        snprintf(b, sizeof(b), LV_SYMBOL_WARNING " %s", s_problem);
+    }
+    set(s_r_range, b);
+    lv_obj_set_style_text_color(s_r_range, s_problem ? C_SEL : C_DIM, 0);
 
     time_t t = time(NULL);
     if (t > 1700000000) {
@@ -451,9 +454,9 @@ void ui_set_route(const route_t *r)
     render();
 }
 
-void ui_set_online(bool ok)
+void ui_set_status(const char *problem)
 {
-    s_online = ok;
+    s_problem = problem;
     render();
 }
 
