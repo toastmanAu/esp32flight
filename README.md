@@ -220,6 +220,7 @@ Fourteen supported configurations, all running the same code. The Waveshare 800x
 - **M5Stack Tab5** (5", 1280x720, ~$60): ESP32-P4 with Wi-Fi over its ESP32-C6, battery, the crispest screen of the fleet. All three display generations (ILI9881C, ST7123, ST7121) are auto-detected.
 - **Guition JC8012P4A1** (10.1", 800x1280, ESP32-P4, ~$40): the biggest screen of the fleet, Wi-Fi over its ESP32-C6, clean-room GSL3680 touch driver. Panel revision V1 hardware-confirmed; V2 (rear-case batch 2628+) and V3 boards (ESP32-P4 v3.x chip) have their own builds awaiting testers.
 - **Elecrow CrowPanel Advanced 10.1 ESP32-P4** (10.1", 1024x600): Wi-Fi over its ESP32-C6, GT911 touch, real backlight dimming. Hardware-confirmed on board revision V1.2 by its first owner, who also contributed fixes; V1.1 uses the same wiring, V1.0 does not.
+- **LilyGO T-Display-S3-Long** (3.4" bar, 640x180): its own screens for the long display. Build from source; see [its README](docs/T-DISPLAY-LONG.md).
 
 ## Building from source
 
