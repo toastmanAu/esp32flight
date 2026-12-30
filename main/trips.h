@@ -1,5 +1,6 @@
 /* Saved flights: a short list to switch between, and flights that are
- * tracked by themselves on their day. Bar display only. Any task. */
+ * tracked by themselves on their day. For the bar display and the mini, which
+ * supply the trips_port_ functions. Any task. */
 #pragma once
 
 #include <stdbool.h>
@@ -23,6 +24,8 @@ typedef struct {
     uint8_t  tries;             /* look-ups made */
     bool     looked;
     int64_t  next_try;
+    bool     has_from;          /* where it leaves from */
+    float    from_lat, from_lon;
 } trip_t;
 
 void trips_init(void);
@@ -38,7 +41,15 @@ void trips_when(const trip_t *t, char *out, size_t n);
 /* for the flight task */
 void trips_tick(void);                      /* start and end what is due */
 bool trips_next_lookup(trip_t *out);        /* one that lacks its route */
-void trips_looked(uint16_t uid, const char *id, const char *from, const char *to, bool off_ok, int off_s);
+void trips_looked(const trip_t *t);         /* the same, with what was found */
 void trips_rename(const char *id, const char *callsign);
-bool trips_other_day(const char *id, double flown_km);
+/* an aircraft in the air there is the same flight number of another day */
+bool trips_other_day(const char *id, double lat, double lon);
 void trips_seen(const char *id, bool in_air, bool landed);
+
+/* what differs between the boards */
+bool trips_port_tracked(const char *id);    /* is it the one being tracked? */
+void trips_port_track(const char *id);      /* NULL: stop */
+void trips_port_started(const char *id);    /* it began by itself */
+bool trips_port_home_offset(int *off_s);    /* false: not known yet */
+void trips_port_clock(char *out, size_t n, int hour, int min);

@@ -777,10 +777,15 @@ static void trips_lookup(void)
         const airport_t *o = &rt->origin, *d = &rt->destination;
         strlcpy(t.from, o->iata[0] ? o->iata : o->icao, sizeof(t.from));
         strlcpy(t.to, d->iata[0] ? d->iata : d->icao, sizeof(t.to));
+        t.has_from = true;
+        t.from_lat = o->lat;
+        t.from_lon = o->lon;
         ok = tz_offset_for(o->icao, o->lat, o->lon, &off);
     }
     ESP_LOGI(TAG, "saved flight %s: %s-%s, UTC%+d min%s", t.id, t.from, t.to, off / 60, ok ? "" : " (unknown)");
-    trips_looked(t.uid, t.id, t.from, t.to, ok, off);
+    t.off_ok = ok;
+    t.off_s = off;
+    trips_looked(&t);
 }
 
 static bool track_match(const aircraft_t *ac, const char *id)
@@ -792,12 +797,7 @@ static bool track_match(const aircraft_t *ac, const char *id)
 /* A saved flight for today, and this is yesterday's still on its way? */
 static bool track_other_day(const char *id, const aircraft_t *ac)
 {
-    if (ac->on_ground || !ac->has_pos) {
-        return false;
-    }
-    const route_info_t *rt = routes_get_cached(ac->callsign[0] ? ac->callsign : id);
-    return rt != NULL && rt->valid &&
-           trips_other_day(id, geo_haversine_km(rt->origin.lat, rt->origin.lon, ac->lat, ac->lon));
+    return !ac->on_ground && ac->has_pos && trips_other_day(id, ac->lat, ac->lon);
 }
 
 /* The tracked flight is shown next to the normal sky, not instead of it.

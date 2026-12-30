@@ -1,23 +1,65 @@
 #include "sdkconfig.h"
-#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG || defined(ESP32FLIGHT_MINI)
 
 #include "trips.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
-#include "clock_fmt.h"
 #include "esp_log.h"
-#include "flight_task.h"
+#include "geo_math.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "settings.h"
 #include "trips_time.h"
-#include "tz.h"
-#include "ui.h"
 #ifdef ESP_PLATFORM
 #include "nvs.h"
+#endif
+
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+#include "clock_fmt.h"
+#include "flight_task.h"
+#include "settings.h"
+#include "tz.h"
+#include "ui.h"
+
+bool trips_port_tracked(const char *id)
+{
+    const settings_t *c = settings_get();
+    return c->track_on && strcasecmp(c->track_id, id) == 0;
+}
+
+void trips_port_track(const char *id)
+{
+    settings_t *c = settings_get();
+    if (id != NULL) {
+        strlcpy(c->track_id, id, sizeof(c->track_id));
+    }
+    c->track_on = id != NULL;
+    settings_save();
+    if (id != NULL) {
+        flight_task_track_now();
+    }
+}
+
+void trips_port_started(const char *id)
+{
+    char m[48];
+    snprintf(m, sizeof(m), "Now tracking %s", id);
+    ui_notice(m);
+}
+
+bool trips_port_home_offset(int *off_s)
+{
+    *off_s = tz_home_offset();
+    return tz_home_known();
+}
+
+void trips_port_clock(char *out, size_t n, int hour, int min)
+{
+    clock_fmt(out, n, hour, min);
+}
 #endif
 
 static const char *TAG = "trips";
@@ -27,7 +69,7 @@ static struct {
     uint16_t version, next_uid;
     int32_t  n;
     trip_t   t[TRIPS_MAX];
-} s_db = { .version = 1, .next_uid = 1 };
+} s_db = { .version = 2, .next_uid = 1 };
 static SemaphoreHandle_t s_lock;
 
 #define LOCK()   xSemaphoreTake(s_lock, portMAX_DELAY)
@@ -95,21 +137,18 @@ static void drop(trip_t *t)
     s_db.n--;
 }
 
-static bool tracked(const trip_t *t)
-{
-    const settings_t *c = settings_get();
-    return c->track_on && strcasecmp(c->track_id, t->id) == 0;
-}
-
 /* present time at the airport it leaves from, else at home */
 static int64_t local_now(const trip_t *t)
 {
-    return (int64_t)time(NULL) + (t->off_ok ? t->off_s : tz_home_offset());
+    int home = 0;
+    trips_port_home_offset(&home);
+    return (int64_t)time(NULL) + (t->off_ok ? t->off_s : home);
 }
 
 static bool clock_ok(void)
 {
-    return time(NULL) > 1700000000 && tz_home_known();
+    int home;
+    return time(NULL) > 1700000000 && trips_port_home_offset(&home);
 }
 
 int trips_list(trip_t out[TRIPS_MAX])
@@ -191,15 +230,6 @@ bool trips_delete(uint16_t uid)
     return t != NULL;
 }
 
-static void track(const char *id)
-{
-    settings_t *c = settings_get();
-    strlcpy(c->track_id, id, sizeof(c->track_id));
-    c->track_on = true;
-    settings_save();
-    flight_task_track_now();
-}
-
 bool trips_track(uint16_t uid, char *id, size_t n)
 {
     LOCK();
@@ -209,7 +239,7 @@ bool trips_track(uint16_t uid, char *id, size_t n)
     }
     UNLOCK();
     if (t != NULL) {
-        track(id);
+        trips_port_track(id);
     }
     return t != NULL;
 }
@@ -220,7 +250,7 @@ void trips_when(const trip_t *t, char *out, size_t n)
                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     if (t->state == TRIP_DONE) {
         strlcpy(out, t->landed ? "landed" : t->first_air ? "finished" : "was not seen", n);
-    } else if (tracked(t) && (!t->dated || t->state == TRIP_ACTIVE)) {
+    } else if (trips_port_tracked(t->id) && (!t->dated || t->state == TRIP_ACTIVE)) {
         strlcpy(out, t->landed ? "landed" : "tracking", n);
     } else if (!t->dated) {
         strlcpy(out, "any day", n);
@@ -230,7 +260,7 @@ void trips_when(const trip_t *t, char *out, size_t n)
         char hm[12] = "";
         gmtime_r(&d, &tm);
         if (t->timed) {
-            clock_fmt(hm, sizeof(hm), tm.tm_hour, tm.tm_min);
+            trips_port_clock(hm, sizeof(hm), tm.tm_hour, tm.tm_min);
         }
         snprintf(out, n, "%d %s%s%s", tm.tm_mday, mon[tm.tm_mon], hm[0] ? " " : "", hm);
     }
@@ -265,7 +295,7 @@ void trips_tick(void)
             t->state = TRIP_DONE;
             t->ended = now;
             changed = true;
-            if (tracked(t)) {
+            if (trips_port_tracked(t->id)) {
                 strlcpy(stop, t->id, sizeof(stop));
             }
         } else if (t->state == TRIP_DONE && now > t->ended + 24 * TRIP_H) {
@@ -278,15 +308,12 @@ void trips_tick(void)
     }
     UNLOCK();
     if (start[0]) {
-        char m[48];
         ESP_LOGI(TAG, "%s is due", start);
-        track(start);
-        snprintf(m, sizeof(m), "Now tracking %s", start);
-        ui_notice(m);
+        trips_port_track(start);
+        trips_port_started(start);
     } else if (stop[0]) {
         ESP_LOGI(TAG, "%s is over", stop);
-        settings_get()->track_on = false;
-        settings_save();
+        trips_port_track(NULL);
     }
 }
 
@@ -299,7 +326,7 @@ bool trips_next_lookup(trip_t *out)
         trip_t *t = &s_db.t[i];
         if (!t->looked && t->tries < 5 && now >= t->next_try) {
             t->tries++;
-            t->next_try = now + 120;
+            t->next_try = now + (t->tries < 3 ? 15 : 120);
             *out = *t;
             found = true;
         }
@@ -308,17 +335,20 @@ bool trips_next_lookup(trip_t *out)
     return found;
 }
 
-void trips_looked(uint16_t uid, const char *id, const char *from, const char *to, bool off_ok, int off_s)
+void trips_looked(const trip_t *f)
 {
     LOCK();
-    trip_t *t = by_uid(uid);
+    trip_t *t = by_uid(f->uid);
     if (t != NULL) {
-        strlcpy(t->id, id, sizeof(t->id));
-        strlcpy(t->from, from, sizeof(t->from));
-        strlcpy(t->to, to, sizeof(t->to));
-        t->off_ok = off_ok;
-        t->off_s = off_s;
-        t->looked = off_ok;
+        strlcpy(t->id, f->id, sizeof(t->id));
+        strlcpy(t->from, f->from, sizeof(t->from));
+        strlcpy(t->to, f->to, sizeof(t->to));
+        t->has_from = f->has_from;
+        t->from_lat = f->from_lat;
+        t->from_lon = f->from_lon;
+        t->off_ok = f->off_ok;
+        t->off_s = f->off_s;
+        t->looked = f->has_from && f->off_ok;
         save();
     }
     UNLOCK();
@@ -340,11 +370,17 @@ void trips_rename(const char *id, const char *callsign)
     UNLOCK();
 }
 
-bool trips_other_day(const char *id, double flown_km)
+bool trips_other_day(const char *id, double lat, double lon)
 {
     LOCK();
     const trip_t *t = active(id);
-    bool other = t != NULL && !t->first_air && trip_other_day(local_now(t), flown_km, t->dep, t->timed);
+    bool other = false;
+    if (t != NULL && !t->first_air) {
+        /* where it comes from is about to be looked up: wait for that */
+        other = t->has_from ? trip_other_day(local_now(t), geo_haversine_km(t->from_lat, t->from_lon, lat, lon),
+                                             t->dep, t->timed)
+                            : t->tries < 3;
+    }
     UNLOCK();
     return other;
 }

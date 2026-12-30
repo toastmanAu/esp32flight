@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "trips.h"
 
 static const char *TAG = "main";
 
@@ -45,6 +46,63 @@ static void message(const char *title, const char *text)
     board_unlock();
 }
 
+/* ---------- saved flights ---------- */
+
+static volatile bool s_home_known;
+static volatile int s_home_off;
+
+bool trips_port_tracked(const char *id)
+{
+    return strcmp(g_cfg.follow, id) == 0;
+}
+
+void trips_port_track(const char *id)
+{
+    board_lock(-1);
+    ui_follow(id != NULL ? id : "");
+    board_unlock();
+}
+
+void trips_port_started(const char *id)
+{
+}
+
+bool trips_port_home_offset(int *off_s)
+{
+    *off_s = s_home_off;
+    return s_home_known;
+}
+
+void trips_port_clock(char *out, size_t n, int hour, int min)
+{
+    snprintf(out, n, "%02d:%02d", hour, min);
+}
+
+/* callsign, route and departure time zone, for one of them */
+static void trips_lookup(void)
+{
+    trip_t t;
+    if (!trips_next_lookup(&t)) {
+        return;
+    }
+    flight_t f = { 0 };
+    route_t r;
+    int off = 0;
+    strlcpy(f.callsign, t.id, sizeof(f.callsign));
+    flights_radio_callsign(f.callsign, sizeof(f.callsign));
+    strlcpy(t.id, f.callsign, sizeof(t.id));
+    if (flights_route(&f, &r) && r.valid) {
+        strlcpy(t.from, r.from, sizeof(t.from));
+        strlcpy(t.to, r.to, sizeof(t.to));
+        t.has_from = true;
+        t.from_lat = r.from_lat;
+        t.from_lon = r.from_lon;
+        t.off_ok = flights_utc_offset(r.from_lat, r.from_lon, &off);
+        t.off_s = off;
+    }
+    trips_looked(&t);
+}
+
 static void data_task(void *arg)
 {
     float lat = g_cfg.lat, lon = g_cfg.lon;
@@ -71,6 +129,8 @@ static void data_task(void *arg)
     static flight_t list[MAX_FLIGHTS + 1], fol;     /* fol: the followed one, out of range */
     int64_t fol_ok = INT64_MIN / 2, fol_next = 0;
     static route_t route;
+    s_home_off = off;
+    s_home_known = true;
     board_lock(-1);
     ui_set_home(lat, lon, off);
     ui_message(NULL, NULL);
@@ -79,6 +139,7 @@ static void data_task(void *arg)
     int64_t next = 0, route_retry = 0, last_ok = INT64_MIN / 2;
     int64_t map_next = 0;
     int map_wait_s = 600;
+    char alt_who[sizeof(g_cfg.follow)] = "";
     char fol_who[sizeof(g_cfg.follow)] = "", rmap_who[sizeof(g_cfg.follow)] = "";
     const void *rmap = NULL;
     int64_t rmap_next = 0;
@@ -89,6 +150,7 @@ static void data_task(void *arg)
     board_unlock();
     int changes = 0;
     int64_t asked = 0;
+    int last_alt = 0;             /* of the followed one; 0: not seen in the air */
     for (;;) {
         int64_t now = esp_timer_get_time();
         flight_t sel;
@@ -103,6 +165,7 @@ static void data_task(void *arg)
             strlcpy(cs, want, sizeof(cs));
             flights_radio_callsign(cs, sizeof(cs));
             if (strcmp(cs, want) != 0) {
+                trips_rename(want, cs);
                 board_lock(-1);
                 if (ui_follow_changes() == ch) {
                     ui_follow(cs);
@@ -110,11 +173,21 @@ static void data_task(void *arg)
                 board_unlock();
                 continue;
             }
+            last_alt = strcmp(alt_who, want) == 0 ? last_alt : 0;
+            strlcpy(alt_who, want, sizeof(alt_who));
             fol_who[0] = fol.callsign[0] = route.callsign[0] = rmap_who[0] = '\0';
             route_retry = 0;
             next = asked + 1500000;       /* now, but one request a second */
         }
         if (now >= next) {
+            trips_tick();
+            trips_lookup();
+            board_lock(-1);
+            bool due = ui_follow_changes() != changes;
+            board_unlock();
+            if (due) {
+                continue;             /* one of them starts or ends now */
+            }
             asked = now;
             int n = flights_fetch(lat, lon, g_cfg.radius_km, list, MAX_FLIGHTS);
             int total = n;
@@ -122,8 +195,12 @@ static void data_task(void *arg)
             board_lock(-1);
             strlcpy(who, g_cfg.follow, sizeof(who));
             board_unlock();
+            const flight_t *seen = NULL;     /* the followed one, just now */
+            bool lost = false;
             for (int i = 0; i < n; i++) {
-                if (strcmp(list[i].callsign, who) == 0) {
+                if (who[0] && strcmp(list[i].callsign, who) == 0) {
+                    list[i].other_day = trips_other_day(who, list[i].lat, list[i].lon);
+                    seen = list[i].other_day ? NULL : &list[i];
                     who[0] = '\0';           /* right here */
                 }
             }
@@ -139,19 +216,31 @@ static void data_task(void *arg)
                     vTaskDelay(pdMS_TO_TICKS(1100));   /* one request a second */
                     flight_t f;
                     int got = flights_find(who, lat, lon, &f);
+                    if (got > 0 && !f.ground && trips_other_day(who, f.lat, f.lon)) {
+                        got = 0;
+                    }
                     if (got > 0) {
                         fol = f;
                         fol.extra = true;
                         strlcpy(fol.callsign, who, sizeof(fol.callsign));
                         fol_ok = esp_timer_get_time();
+                        seen = &fol;
                     } else if (got == 0) {
+                        lost = true;
                         fol_next = esp_timer_get_time() + 60 * 1000000LL;
                     }
                 }
                 /* a missed answer or two does not matter */
                 if (esp_timer_get_time() - fol_ok < 60 * 1000000LL) {
                     list[total++] = fol;
+                    lost = false;
                 }
+            }
+            if (seen != NULL && !seen->ground) {
+                last_alt = seen->alt_ft;
+                trips_seen(seen->callsign, true, false);
+            } else if (seen != NULL || (lost && last_alt > 0 && last_alt < 2500)) {
+                trips_seen(seen != NULL ? seen->callsign : who, false, true);    /* down */
             }
             board_lock(-1);
             if (n >= 0) {
@@ -233,6 +322,7 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
     config_load();
+    trips_init();
     board_init();
     xTaskCreate(button_task, "button", 3072, NULL, 4, NULL);
     if (g_cfg.ssid[0] == '\0') {

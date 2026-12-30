@@ -17,6 +17,7 @@ typedef struct {
     float dist_km, dir_deg;
     bool  military, heli;
     bool  ground, extra;         /* only the followed one; extra: not in range */
+    bool  other_day;             /* its number is followed, but another day's flight */
     int64_t fix_us;              /* when the position was valid */
 } flight_t;
 
@@ -87,7 +88,7 @@ const void *route_map_ready(const route_t *r);
 bool route_map_build(const route_t *r);
 
 /* ui.c; call with the board lock held */
-enum { VIEW_RADAR, VIEW_DETAIL, VIEW_ROUTE, VIEW_CLOCK, VIEW_COUNT };
+enum { VIEW_RADAR, VIEW_DETAIL, VIEW_ROUTE, VIEW_FLIGHTS, VIEW_CLOCK, VIEW_COUNT };
 void ui_init(void);
 void ui_message(const char *title, const char *text);    /* NULL: back to views */
 void ui_portal(const char *ssid, const char *pass);

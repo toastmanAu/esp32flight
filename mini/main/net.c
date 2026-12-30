@@ -17,6 +17,7 @@
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
+#include "trips.h"
 
 static const char *TAG = "net";
 config_t g_cfg;
@@ -158,6 +159,26 @@ static esp_err_t page_get(httpd_req_t *r)
             "<script>setInterval(()=>fetch('/track').then(r=>r.text()).then(t=>st.textContent=t),4000)</script>",
             cs, cs[0] ? "Track / reload" : "Track");
         httpd_resp_sendstr_chunk(r, b);
+        httpd_resp_sendstr_chunk(r, "<h2>Saved flights</h2>");
+        trip_t t[TRIPS_MAX];
+        int n = trips_list(t);
+        for (int i = 0; i < n; i++) {
+            char when[24];
+            trips_when(&t[i], when, sizeof(when));
+            snprintf(b, sizeof(b),
+                "<form method=post action=/trips><b>%s</b> %s%s%s <small>%s</small><div class=two>"
+                "<button name=track value=%u>Track now</button><button name=del value=%u>Delete</button></div></form>",
+                t[i].id, t[i].from, t[i].from[0] ? "-" : "", t[i].to, when, t[i].uid, t[i].uid);
+            httpd_resp_sendstr_chunk(r, b);
+        }
+        httpd_resp_sendstr_chunk(r,
+            "<form method=post action=/trips><label>Flight<input name=add maxlength=9 required "
+            "autocapitalize=characters placeholder=CX174></label><div class=two><label>Departure date"
+            "<input name=date type=date></label><label>Time<input name=time type=time></label></div>"
+            "<button>Save flight</button></form><small>Up to 6. With a date, the flight is tracked by itself on "
+            "that day, from an hour before departure until half an hour after landing. Date and time as on the "
+            "ticket, local at the airport it leaves from. The time may be left out, but it keeps the same flight "
+            "of the day before apart. Without a date it is only a shortcut.</small>");
     }
     httpd_resp_sendstr_chunk(r,
         "<h2>Flight radar setup</h2><form method=post action=/save>"
@@ -234,29 +255,75 @@ static esp_err_t track_get(httpd_req_t *r)
     return httpd_resp_sendstr(r, st);
 }
 
-static esp_err_t track_post(httpd_req_t *r)
+static bool receive(httpd_req_t *r, char *body, size_t cap)
 {
-    char body[80], v[24], cs[sizeof(g_cfg.follow)];
     int len = 0;
-    if (r->content_len >= sizeof(body)) {
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "too long");
+    if (r->content_len >= cap) {
+        httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "too long");
+        return false;
     }
     while (len < (int)r->content_len) {
         int n = httpd_req_recv(r, body + len, r->content_len - len);
         if (n <= 0) {
-            return ESP_FAIL;
+            return false;
         }
         len += n;
     }
     body[len] = '\0';
-    size_t k = 0;                /* letters and digits only: it goes into a URL */
-    field(body, "cs", v, sizeof(v));
-    for (const char *q = v; *q && k + 1 < sizeof(cs); q++) {
+    return true;
+}
+
+/* letters and digits only: it goes into a URL */
+static void flight_field(const char *body, const char *key, char cs[sizeof(g_cfg.follow)])
+{
+    char v[24];
+    size_t k = 0;
+    field(body, key, v, sizeof(v));
+    for (const char *q = v; *q && k + 1 < sizeof(g_cfg.follow); q++) {
         if (isalnum((unsigned char)*q)) {
             cs[k++] = toupper((unsigned char)*q);
         }
     }
     cs[k] = '\0';
+}
+
+static esp_err_t trips_post(httpd_req_t *r)
+{
+    char body[120], v[24], w[24], cs[12];
+    if (!receive(r, body, sizeof(body))) {
+        return ESP_FAIL;
+    }
+    const char *err = NULL;
+    if (field(body, "track", v, sizeof(v))) {
+        trips_track((uint16_t)atoi(v), cs, sizeof(cs));
+    } else if (field(body, "del", v, sizeof(v))) {
+        trips_delete((uint16_t)atoi(v));
+    } else {
+        flight_field(body, "add", cs);
+        field(body, "date", v, sizeof(v));
+        field(body, "time", w, sizeof(w));
+        err = trips_add(cs, v, w);
+    }
+    if (err != NULL) {
+        char b[200];
+        snprintf(b, sizeof(b), "<meta name=viewport content='width=device-width'>"
+                 "<body style='font:20px system-ui;padding:2em'>%s<p><a href=/>Back</a>", err);
+        httpd_resp_set_status(r, "400 Bad Request");
+        httpd_resp_set_type(r, "text/html");
+        return httpd_resp_sendstr(r, b);
+    }
+    httpd_resp_set_status(r, "303 See Other");
+    httpd_resp_set_hdr(r, "Location", "/");
+    return httpd_resp_send(r, NULL, 0);
+}
+
+static esp_err_t track_post(httpd_req_t *r)
+{
+    char body[80], v[24], cs[sizeof(g_cfg.follow)];
+    if (!receive(r, body, sizeof(body))) {
+        return ESP_FAIL;
+    }
+    flight_field(body, "cs", cs);
     field(body, "do", v, sizeof(v));
     board_lock(-1);
     ui_follow(strcmp(v, "stop") == 0 ? "" : cs);
@@ -344,6 +411,8 @@ void net_web_start(void)
         const httpd_uri_t tp = { .uri = "/track", .method = HTTP_POST, .handler = track_post };
         httpd_register_uri_handler(s, &tg);
         httpd_register_uri_handler(s, &tp);
+        const httpd_uri_t fp = { .uri = "/trips", .method = HTTP_POST, .handler = trips_post };
+        httpd_register_uri_handler(s, &fp);
     }
     httpd_register_err_handler(s, HTTPD_404_NOT_FOUND, redirect);
 }

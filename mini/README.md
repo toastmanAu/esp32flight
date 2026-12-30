@@ -43,6 +43,13 @@ At the top is the **flight tracker**: enter a flight, as on the ticket (CX174) o
 by its radio callsign (CPA174), and it is followed at once. The last one is
 remembered, so if you lose it, "Track / reload" brings it back.
 
+Below it are the **saved flights**, up to six, to switch between here or on the
+display. With a date, a flight is followed by itself on that day: from an hour before
+departure until half an hour after landing. Enter date and time as on the ticket, in the
+local time of the airport it leaves from. The time may be left out, but it keeps the same
+flight of the day before apart, which may still be in the air. A flight that is due takes
+over from the one being followed. One that is over is removed a day later.
+
 | Setting | |
 |---|---|
 | Radar range | 10 to 250 km. At 40 to 60 km there is less crowding |
@@ -54,10 +61,11 @@ remembered, so if you lose it, "Track / reload" brings it back.
 
 | | |
 |---|---|
-| Swipe left or right, or press BOOT | next view: radar, flight details, route, clock |
+| Swipe left or right, or press BOOT | next view: radar, flight details, route, saved flights, clock |
 | Tap an aircraft on the radar | select it for 30 seconds; otherwise the nearest is |
 | Tap the flight details | next aircraft |
-| Hold an aircraft, or its details, for a second | follow it (marked with an eye). To stop or change flights, use the settings page |
+| Tap a saved flight | follow it; tap it again for its route. Drag the list up for more |
+| Hold an aircraft, or its details, for a second | follow it (marked with an eye). To stop, use the settings page |
 | Hold BOOT for 5 seconds | forget the Wi-Fi and set up again |
 
 The top of the radar shows the number of aircraft in range (24+ when there are

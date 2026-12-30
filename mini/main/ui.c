@@ -9,6 +9,7 @@
 #include "esp_timer.h"
 #include "geo_math.h"
 #include "lvgl.h"
+#include "trips.h"
 
 LV_FONT_DECLARE(font_pl_10);
 LV_FONT_DECLARE(font_pl_14);
@@ -46,6 +47,8 @@ static lv_obj_t *s_views[VIEW_COUNT], *s_msg, *s_msg_t, *s_msg_x, *s_qr;
 static lv_obj_t *s_r_cs, *s_r_info, *s_r_top, *s_r_range;
 static lv_obj_t *s_t_cs, *s_t_osm, *s_t_left, *s_t_sub;
 static lv_obj_t *s_d_arc, *s_d_cs, *s_d_type, *s_d_route, *s_d_city, *s_d_alt, *s_d_gs, *s_d_dist;
+static struct { lv_obj_t *box, *id, *when; uint16_t uid; } s_fl[TRIPS_MAX];
+static lv_obj_t *s_fl_none;
 static lv_obj_t *s_c_time, *s_c_date, *s_c_near;
 
 static const flight_t *sel(void)
@@ -63,7 +66,7 @@ static void redraw_route(void);
 
 static bool followed(const flight_t *f)
 {
-    return g_cfg.follow[0] && strcmp(f->callsign, g_cfg.follow) == 0;
+    return g_cfg.follow[0] && !f->other_day && strcmp(f->callsign, g_cfg.follow) == 0;
 }
 
 static const char *compass(float d)
@@ -554,6 +557,29 @@ static void render(void)
     set(s_c_near, b);
 }
 
+static void render_flights(void)
+{
+    trip_t t[TRIPS_MAX];
+    char b[32], w[24];
+    int n = trips_list(t);
+    (n == 0 ? lv_obj_clear_flag : lv_obj_add_flag)(s_fl_none, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < TRIPS_MAX; i++) {
+        (i < n ? lv_obj_clear_flag : lv_obj_add_flag)(s_fl[i].box, LV_OBJ_FLAG_HIDDEN);
+        if (i >= n) {
+            continue;
+        }
+        bool on = g_cfg.follow[0] && strcmp(g_cfg.follow, t[i].id) == 0;
+        s_fl[i].uid = t[i].uid;
+        snprintf(b, sizeof(b), "%s%s", on ? LV_SYMBOL_EYE_OPEN " " : "", t[i].id);
+        set(s_fl[i].id, b);
+        trips_when(&t[i], w, sizeof(w));
+        snprintf(b, sizeof(b), "%s%s%s%s%s", t[i].from, t[i].from[0] ? "-" : "", t[i].to,
+                 t[i].from[0] ? "  " : "", w);
+        set(s_fl[i].when, b);
+        lv_obj_set_style_bg_color(s_fl[i].box, lv_color_hex(on ? 0x1f4a80 : 0x141d30), 0);
+    }
+}
+
 static void show_view(int v)
 {
     s_view = (v + VIEW_COUNT) % VIEW_COUNT;
@@ -561,6 +587,9 @@ static void show_view(int v)
     lay_out_route();
     for (int i = 0; i < VIEW_COUNT; i++) {
         (i == s_view ? lv_obj_clear_flag : lv_obj_add_flag)(s_views[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_view == VIEW_FLIGHTS) {
+        render_flights();
     }
     render();
 }
@@ -610,7 +639,7 @@ void ui_follow(const char *cs)
 {
     const flight_t *f = NULL;
     for (int i = 0; i < s_n; i++) {
-        if (cs[0] && strcmp(s_f[i].callsign, cs) == 0) {
+        if (cs[0] && !s_f[i].other_day && strcmp(s_f[i].callsign, cs) == 0) {
             f = &s_f[i];
         }
     }
@@ -686,7 +715,8 @@ static void hold_cb(lv_event_t *e)
     }
     lv_point_t p;
     lv_indev_get_point(lv_indev_get_act(), &p);
-    if (LV_ABS(p.x - s_press.x) > 12 || LV_ABS(p.y - s_press.y) > 12 || s_view == VIEW_CLOCK) {
+    if (LV_ABS(p.x - s_press.x) > 12 || LV_ABS(p.y - s_press.y) > 12 || s_view == VIEW_CLOCK ||
+        s_view == VIEW_FLIGHTS) {
         return;                   /* a slow swipe */
     }
     const flight_t *f = sel();
@@ -745,7 +775,25 @@ static void tick_cb(lv_timer_t *t)
     if (s_view == VIEW_ROUTE) {
         redraw_route();
     }
+    if (s_view == VIEW_FLIGHTS) {
+        render_flights();
+    }
     render();
+}
+
+static void flight_click_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    char was[sizeof(g_cfg.follow)], id[12];
+    strlcpy(was, g_cfg.follow, sizeof(was));
+    if (!trips_track(s_fl[i].uid, id, sizeof(id))) {
+        return;
+    }
+    if (strcmp(was, id) == 0) {
+        show_view(VIEW_ROUTE);         /* followed already: show it */
+    } else {
+        render_flights();
+    }
 }
 
 static lv_obj_t *lbl(lv_obj_t *p, const lv_font_t *f, lv_color_t c, int y, int w)
@@ -836,6 +884,30 @@ void ui_init(void)
     pill(s_t_osm);
     pill(s_t_left);
     pill(s_t_sub);
+
+    p = s_views[VIEW_FLIGHTS];
+    set(lbl(p, &font_pl_14, C_ACC, 20, 120), "Saved flights");
+    lv_obj_t *list = lv_obj_create(p);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_size(list, 190, 150);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 42);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_ACTIVE);
+    for (int i = 0; i < TRIPS_MAX; i++) {
+        lv_obj_t *b = s_fl[i].box = lv_obj_create(list);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_size(b, 184, 44);
+        lv_obj_set_pos(b, 3, i * 48);
+        lv_obj_set_style_radius(b, 8, 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(b, flight_click_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)i);
+        s_fl[i].id = lbl(b, &font_pl_16, C_TEXT, 3, 170);
+        s_fl[i].when = lbl(b, &font_pl_14, C_DIM, 22, 176);
+    }
+    s_fl_none = lbl(p, &font_pl_14, C_DIM, 96, 190);
+    lv_obj_set_height(s_fl_none, 3 * lv_font_get_line_height(&font_pl_14));
+    set(s_fl_none, "None yet.\nAdd them on the\nsettings page");
 
     p = s_views[VIEW_CLOCK];
     s_c_date = lbl(p, &font_pl_16, C_DIM, 48, 160);
