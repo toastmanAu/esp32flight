@@ -35,7 +35,7 @@ static lv_img_dsc_t s_map = { .header = { .cf = LV_IMG_CF_TRUE_COLOR, .w = MAP_P
                               .data_size = MAP_PX * MAP_PX * 2 };
 
 static lv_obj_t *s_views[VIEW_COUNT], *s_msg, *s_msg_t, *s_msg_x, *s_qr;
-static lv_obj_t *s_r_cs, *s_r_info, *s_r_range, *s_r_osm;
+static lv_obj_t *s_r_cs, *s_r_info, *s_r_top, *s_r_range;
 static lv_obj_t *s_d_arc, *s_d_cs, *s_d_type, *s_d_route, *s_d_city, *s_d_alt, *s_d_gs, *s_d_dist;
 static lv_obj_t *s_c_time, *s_c_date, *s_c_near;
 
@@ -126,6 +126,85 @@ static void draw_plane(lv_draw_ctx_t *dc, const lv_area_t *o, const flight_t *f,
     }
 }
 
+/* Where everything goes on the radar. Worked out once per picture: it is
+ * drawn in bands, and an aircraft must not move between two of them. */
+static struct { int16_t x, y; bool named; lv_area_t name; } s_at[MAX_FLIGHTS];
+
+static bool overlap(const lv_area_t *a, const lv_area_t *b)
+{
+    return a->x1 <= b->x2 && b->x1 <= a->x2 && a->y1 <= b->y2 && b->y1 <= a->y2;
+}
+
+static bool name_fits(int me, const lv_area_t *a)
+{
+    /* the captions at the top and bottom, and the compass letters */
+    static const lv_area_t taken[] = { { 46, 0, 193, 47 }, { 65, 180, 174, 239 },
+                                       { 0, 111, 16, 128 }, { 223, 111, 239, 128 } };
+    for (int i = 0; i < 4; i++) {
+        int dx = (i & 1 ? a->x2 : a->x1) - 120, dy = (i & 2 ? a->y2 : a->y1) - 120;
+        if (dx * dx + dy * dy > 118 * 118 || overlap(a, &taken[i])) {
+            return false;
+        }
+    }
+    for (int i = 0; i < s_n; i++) {
+        const lv_area_t plane = { s_at[i].x - 7, s_at[i].y - 7, s_at[i].x + 7, s_at[i].y + 7 };
+        if (i != me && (overlap(a, &plane) || (s_at[i].named && overlap(a, &s_at[i].name)))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void lay_out(void)
+{
+    for (int i = 0; i < s_n; i++) {
+        int x, y;
+        screen_pos(&s_f[i], &x, &y);
+        s_at[i].x = LV_CLAMP(-99, x, 339);
+        s_at[i].y = LV_CLAMP(-99, y, 339);
+        s_at[i].named = false;
+    }
+    /* nearest first; the selected one is named at the bottom already */
+    for (int i = 0; i < s_n; i++) {
+        lv_point_t t;
+        if (strcmp(s_f[i].hex, s_sel) == 0) {
+            continue;
+        }
+        lv_txt_get_size(&t, s_f[i].callsign, &font_pl_10, 0, 0, LV_COORD_MAX, 0);
+        const int8_t side[4][2] = { { 11, -t.y / 2 }, { -11 - t.x, -t.y / 2 }, { -t.x / 2, 10 }, { -t.x / 2, -10 - t.y } };
+        for (int k = 0; k < 4 && !s_at[i].named; k++) {
+            lv_area_t a = { .x1 = s_at[i].x + side[k][0], .y1 = s_at[i].y + side[k][1] };
+            a.x2 = a.x1 + t.x - 1;
+            a.y2 = a.y1 + t.y - 1;
+            if (name_fits(i, &a)) {
+                s_at[i].name = a;
+                s_at[i].named = true;
+            }
+        }
+    }
+}
+
+static void redraw_radar(void)
+{
+    lay_out();
+    lv_obj_invalidate(s_views[VIEW_RADAR]);
+}
+
+/* small text with an outline, readable on any map */
+static void draw_name(lv_draw_ctx_t *dc, const lv_area_t *o, const lv_area_t *at, const char *t)
+{
+    static const int8_t off[5][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }, { 0, 0 } };
+    lv_draw_label_dsc_t d;
+    lv_draw_label_dsc_init(&d);
+    d.font = &font_pl_10;
+    for (int i = s_map.data != NULL ? 0 : 4; i < 5; i++) {
+        lv_area_t a = *at;
+        lv_area_move(&a, o->x1 + off[i][0], o->y1 + off[i][1]);
+        d.color = (i == 4) != light() ? C_TEXT : C_BG;
+        lv_draw_label(dc, &d, &a, t, NULL);
+    }
+}
+
 static void radar_draw(lv_event_t *e)
 {
     lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
@@ -159,15 +238,23 @@ static void radar_draw(lv_event_t *e)
     r.radius = LV_RADIUS_CIRCLE;
     const lv_area_t home = { c.x - 3, c.y - 3, c.x + 3, c.y + 3 };
     lv_draw_rect(dc, &r, &home);
+    static const struct { lv_area_t at; char t[2]; } side[] = {
+        { { 116, 2, 126, 14 }, "N" }, { { 228, 114, 238, 126 }, "E" },
+        { { 117, 225, 127, 237 }, "S" }, { { 4, 114, 16, 126 }, "W" } };
+    for (int i = 0; i < 4; i++) {
+        draw_name(dc, &o, &side[i].at, side[i].t);
+    }
 
     for (int pass = 0; pass < 2; pass++) {       /* the selected one on top */
         for (int i = s_n - 1; i >= 0; i--) {
             bool s = strcmp(s_f[i].hex, s_sel) == 0;
-            int x, y;
+            int x = s_at[i].x, y = s_at[i].y;
             if (s != (pass == 1)) {
                 continue;
             }
-            screen_pos(&s_f[i], &x, &y);
+            if (s_at[i].named) {
+                draw_name(dc, &o, &s_at[i].name, s_f[i].callsign);
+            }
             if ((x - 120) * (x - 120) + (y - 120) * (y - 120) < 122 * 122) {
                 draw_plane(dc, &o, &s_f[i], x, y, s);
             }
@@ -185,25 +272,30 @@ static void set(lv_obj_t *l, const char *t)
 static void render(void)
 {
     const flight_t *f = sel();
-    char b[80], a[24];
-    snprintf(b, sizeof(b), "%d km", g_cfg.radius_km);
-    if (s_problem != NULL) {
-        snprintf(b, sizeof(b), LV_SYMBOL_WARNING " %s", s_problem);
-    }
+    char b[80], a[24], clock[10] = "";
+    snprintf(b, sizeof(b), s_map.data ? "%d km  \u00A9 OpenStreetMap" : "%d km", g_cfg.radius_km);
     set(s_r_range, b);
     (f != NULL ? lv_obj_clear_flag : lv_obj_add_flag)(s_r_cs, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_color(s_r_range, s_problem ? C_SEL : C_DIM, 0);
 
     time_t t = time(NULL);
     if (t > 1700000000) {
         t += s_off;
         struct tm tm;
         gmtime_r(&t, &tm);
+        strftime(clock, sizeof(clock), "  %H:%M", &tm);
         strftime(b, sizeof(b), "%H:%M", &tm);
         set(s_c_time, b);
         strftime(b, sizeof(b), "%a %d %b", &tm);
         set(s_c_date, b);
     }
+
+    if (s_problem != NULL) {
+        snprintf(b, sizeof(b), LV_SYMBOL_WARNING " %s%s", s_problem, clock);
+    } else {
+        snprintf(b, sizeof(b), "%d%s plane%s%s", s_n, s_n == MAX_FLIGHTS ? "+" : "", s_n == 1 ? "" : "s", clock);
+    }
+    set(s_r_top, b);
+    lv_obj_set_style_text_color(s_r_top, s_problem ? C_SEL : C_TEXT, 0);
 
     if (f == NULL) {
         set(s_r_cs, "");
@@ -264,6 +356,7 @@ static void render(void)
 static void show_view(int v)
 {
     s_view = (v + VIEW_COUNT) % VIEW_COUNT;
+    lay_out();
     for (int i = 0; i < VIEW_COUNT; i++) {
         (i == s_view ? lv_obj_clear_flag : lv_obj_add_flag)(s_views[i], LV_OBJ_FLAG_HIDDEN);
     }
@@ -280,7 +373,7 @@ static void select_idx(int i)
     strlcpy(s_sel, s_f[i].hex, sizeof(s_sel));
     s_hold_until = esp_timer_get_time() + HOLD_US;
     render();
-    lv_obj_invalidate(s_views[s_view]);
+    redraw_radar();
 }
 
 static void gesture_cb(lv_event_t *e)
@@ -302,8 +395,7 @@ static void click_cb(lv_event_t *e)
         lv_indev_get_point(lv_indev_get_act(), &p);
         int best = -1, bd = 30 * 30;
         for (int i = 0; i < s_n; i++) {
-            int x, y;
-            screen_pos(&s_f[i], &x, &y);
+            int x = s_at[i].x, y = s_at[i].y;
             int d = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y);
             if (d < bd) {
                 bd = d;
@@ -324,7 +416,7 @@ static void click_cb(lv_event_t *e)
 static void tick_cb(lv_timer_t *t)
 {
     if (s_view == VIEW_RADAR && s_n > 0) {
-        lv_obj_invalidate(s_views[VIEW_RADAR]);
+        redraw_radar();
     }
     render();
 }
@@ -373,13 +465,11 @@ void ui_init(void)
     }
     lv_obj_t *p = s_views[VIEW_RADAR];
     lv_obj_add_event_cb(p, radar_draw, LV_EVENT_DRAW_MAIN_END, NULL);
-    s_r_range = lbl(p, &lv_font_montserrat_12, C_DIM, 18, 80);
+    s_r_top = lbl(p, &lv_font_montserrat_12, C_TEXT, 16, 116);
+    s_r_range = lbl(p, &font_pl_10, C_DIM, 33, 146);
     s_r_cs = lbl(p, &font_pl_16, C_TEXT, 182, 110);
     s_r_info = lbl(p, &font_pl_14, C_DIM, 204, 90);
-    s_r_osm = lbl(p, &font_pl_10, C_DIM, 34, 98);
-    set(s_r_osm, "\u00A9 OpenStreetMap");
-    pill(s_r_osm);
-    lv_obj_add_flag(s_r_osm, LV_OBJ_FLAG_HIDDEN);
+    pill(s_r_top);
     pill(s_r_cs);
     pill(s_r_info);
 
@@ -468,15 +558,17 @@ void ui_set_flights(const flight_t *f, int n, int64_t now_us)
         strlcpy(s_sel, s_f[0].hex, sizeof(s_sel));
     }
     render();
-    lv_obj_invalidate(s_views[VIEW_RADAR]);
+    redraw_radar();
 }
 
 void ui_set_map(const void *px)
 {
     s_map.data = px;
-    (px != NULL ? lv_obj_clear_flag : lv_obj_add_flag)(s_r_osm, LV_OBJ_FLAG_HIDDEN);
-    pill(s_r_range);
-    lv_obj_invalidate(s_views[VIEW_RADAR]);
+    if (px != NULL) {
+        pill(s_r_range);
+    }
+    render();
+    redraw_radar();
 }
 
 void ui_set_route(const route_t *r)

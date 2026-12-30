@@ -55,6 +55,10 @@ the settings; it never shows the Wi-Fi password.
 | Tap the flight details | next aircraft |
 | Hold BOOT for 5 seconds | forget the Wi-Fi and set up again |
 
+The top of the radar shows the number of aircraft in range (24+ when there are
+more than it keeps) and the time. Aircraft are named where there is room, the
+nearest first; the selected one is named at the bottom.
+
 On the radar, the colour is the altitude, from green when low to violet at cruise.
 Military aircraft are yellow (brown on the light map) and the selected one is
 orange. The ring around the flight details is the progress along the route.
