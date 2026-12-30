@@ -57,7 +57,7 @@ remembered, so if you lose it, "Track / reload" brings it back.
 | Swipe left or right, or press BOOT | next view: radar, flight details, route, clock |
 | Tap an aircraft on the radar | select it for 30 seconds; otherwise the nearest is |
 | Tap the flight details | next aircraft |
-| Hold an aircraft, or its details, for a second | follow it (marked with an eye); again to stop |
+| Hold an aircraft, or its details, for a second | follow it (marked with an eye). To stop or change flights, use the settings page |
 | Hold BOOT for 5 seconds | forget the Wi-Fi and set up again |
 
 The top of the radar shows the number of aircraft in range (24+ when there are

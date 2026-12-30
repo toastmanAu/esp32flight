@@ -606,7 +606,6 @@ static void press_cb(lv_event_t *e)
     lv_indev_get_point(lv_indev_get_act(), &s_press);
 }
 
-/* hold an aircraft, or its details: follow it, or stop */
 void ui_follow(const char *cs)
 {
     const flight_t *f = NULL;
@@ -678,8 +677,13 @@ void ui_follow_status(char *out, size_t n)
              compass(geo_bearing_deg(s_lat, s_lon, s_fol.lat, s_fol.lon)), when);
 }
 
+/* hold an aircraft, or its details: follow it. Only the settings page stops
+ * or changes that: a finger resting on the display must not lose the flight. */
 static void hold_cb(lv_event_t *e)
 {
+    if (g_cfg.follow[0]) {
+        return;
+    }
     lv_point_t p;
     lv_indev_get_point(lv_indev_get_act(), &p);
     if (LV_ABS(p.x - s_press.x) > 12 || LV_ABS(p.y - s_press.y) > 12 || s_view == VIEW_CLOCK) {
@@ -693,18 +697,16 @@ static void hold_cb(lv_event_t *e)
         }
         f = &s_f[i];
     }
-    if (f == NULL && !g_cfg.follow[0]) {
+    if (f == NULL) {
         return;
     }
-    char cs[sizeof(g_cfg.follow)] = "";
-    if (f != NULL && !followed(f)) {
-        strlcpy(cs, f->callsign, sizeof(cs));
-        for (const char *c = cs; *c; c++) {
-            if (!isalnum((unsigned char)*c)) {
-                return;           /* goes into a URL */
-            }
+    for (const char *c = f->callsign; *c; c++) {
+        if (!isalnum((unsigned char)*c)) {
+            return;               /* goes into a URL */
         }
     }
+    char cs[sizeof(g_cfg.follow)];
+    strlcpy(cs, f->callsign, sizeof(cs));
     ui_follow(cs);
     lv_indev_wait_release(lv_indev_get_act());
 }
