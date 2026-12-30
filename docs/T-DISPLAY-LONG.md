@@ -54,7 +54,7 @@ over USB, or in the web panel after allowing updates in the settings on the disp
 
 | | |
 |---|---|
-| Swipe left or right, or press BOOT | next view: main screen, wide map, statistics |
+| Swipe left or right, or press BOOT | next view: main screen, wide map, statistics, saved flights |
 | Tap the small radar | wide map |
 | Tap an aircraft on the wide map, or a row of the list | select it |
 | Tap empty space on the wide map | back to the main screen |
@@ -84,6 +84,26 @@ anywhere in the world.
 
 Holding never stops or changes tracking. To do that, use the web panel or the settings
 on the display. The web panel keeps the last flight: "Track" loads it again.
+
+## Saved flights
+
+Save up to six flights in the web panel, and switch between them on the display: swipe
+to "Saved flights" and tap one. Tap it again to see it.
+
+With a date, a flight is tracked by itself on that day: from an hour before departure
+until half an hour after landing. Enter the date and time as on the ticket, in the local
+time of the airport it leaves from.
+
+- The time may be left out: tracking then starts at midnight. With it, the board tells
+  the flight better from the same flight number of the day before, which may still be in
+  the air. For an evening flight, do enter it.
+- When a saved flight is due, it takes over from the flight being tracked.
+- A flight never seen in the air is given up 12 hours after its departure time, or when
+  the day is over if there is no time. For a longer delay, delete it and save it again.
+- One that is over is removed from the list a day later.
+- Without a date, a saved flight is only a shortcut.
+
+The board has to be on, but it may be restarted: the list is kept.
 
 ## If the touch goes wild
 

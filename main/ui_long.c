@@ -42,6 +42,7 @@
 #include "flags.h"
 #include "flight_data.h"
 #include "flight_task.h"
+#include "trips.h"
 #include "fonts.h"
 #include "geo_math.h"
 #include "lang.h"
@@ -98,7 +99,8 @@ LV_IMG_DECLARE(img_drone);
 #define VIEW_MAP    1   /* route map overlay, not part of the cycle here */
 #define VIEW_RADAR  2
 #define VIEW_STATS  3
-#define VIEW_COUNT  5
+#define VIEW_FLIGHTS 7  /* 4 to 6 mean other things to ui_set_view */
+#define VIEW_COUNT  8
 
 #define CYCLE_MS       10000
 #define CYCLE_HOLD_MS  30000
@@ -1050,6 +1052,37 @@ static void render_stats(void)
     set_text(s_sv_line, buf);
 }
 
+/* the saved flights, six to a page */
+static struct {
+    lv_obj_t *box, *id, *route, *when;
+    uint16_t uid;
+} s_fl[TRIPS_MAX];
+static lv_obj_t *s_flights_v, *s_fl_none;
+
+static void render_flights(void)
+{
+    trip_t t[TRIPS_MAX];
+    char buf[32];
+    int n = trips_list(t);
+    const settings_t *c = settings_get();
+    show(s_fl_none, n == 0);
+    for (int i = 0; i < TRIPS_MAX; i++) {
+        show(s_fl[i].box, i < n);
+        if (i >= n) {
+            continue;
+        }
+        bool on = c->track_on && strcasecmp(c->track_id, t[i].id) == 0;
+        s_fl[i].uid = t[i].uid;
+        snprintf(buf, sizeof(buf), "%s%s", on ? LV_SYMBOL_EYE_OPEN " " : "", t[i].id);
+        set_text(s_fl[i].id, buf);
+        snprintf(buf, sizeof(buf), "%s%s%s", t[i].from, t[i].from[0] ? "-" : "", t[i].to);
+        set_text(s_fl[i].route, buf);
+        trips_when(&t[i], buf, sizeof(buf));
+        set_text(s_fl[i].when, buf);
+        lv_obj_set_style_bg_color(s_fl[i].box, on ? COL_ROW_SEL : COL_ROW, 0);
+    }
+}
+
 /* only what is on screen; views re-render when they are shown */
 static void render_all(void)
 {
@@ -1057,6 +1090,8 @@ static void render_all(void)
         render_wide();
     } else if (s_view == VIEW_STATS) {
         render_stats();
+    } else if (s_view == VIEW_FLIGHTS) {
+        render_flights();
     } else {
         scope_render(s_small);
         render_detail();
@@ -1081,7 +1116,7 @@ static void select_idx(int i, bool scroll)
 
 static bool view_exists(int v)
 {
-    return v == VIEW_DETAIL || v == VIEW_RADAR || v == VIEW_STATS;
+    return v == VIEW_DETAIL || v == VIEW_RADAR || v == VIEW_STATS || v == VIEW_FLIGHTS;
 }
 
 static int view_step(int from, int dir)
@@ -1089,7 +1124,7 @@ static int view_step(int from, int dir)
     uint8_t m = settings_get()->view_mask & 0x1F;
     for (int i = 1; i < VIEW_COUNT; i++) {
         int v = ((from + dir * i) % VIEW_COUNT + VIEW_COUNT) % VIEW_COUNT;
-        if (view_exists(v) && (m == 0 || (m & (1u << v)))) {
+        if (view_exists(v) && (m == 0 || v == VIEW_FLIGHTS || (m & (1u << v)))) {
             return v;
         }
     }
@@ -1102,6 +1137,7 @@ static void apply_view(int v)
     show(s_dash, s_view == VIEW_DETAIL);
     show(s_wide->root, s_view == VIEW_RADAR);
     show(s_stats_v, s_view == VIEW_STATS);
+    show(s_flights_v, s_view == VIEW_FLIGHTS);
     render_all();
 }
 
@@ -1330,6 +1366,7 @@ static void cycle_timer_cb(lv_timer_t *t)
     (void)t;
     const settings_t *c = settings_get();
     if (s_shown_count == 0 || s_trk.id[0] || c->follow_mode || c->pin_nearest || s_view == VIEW_STATS ||
+        s_view == VIEW_FLIGHTS ||
         (c->wake_display && s_wake_in_rad) || ui_map_hex() != NULL || ui_settings_is_open() ||
         lv_disp_get_inactive_time(NULL) < CYCLE_HOLD_MS) {
         return;
@@ -1346,7 +1383,7 @@ static void motion_timer_cb(lv_timer_t *t)
         return;
     }
     const char *map_hex = ui_map_hex();
-    bool draw = s_view != VIEW_STATS && map_hex == NULL && !ui_settings_is_open();
+    bool draw = s_view != VIEW_STATS && s_view != VIEW_FLIGHTS && map_hex == NULL && !ui_settings_is_open();
     scope_t *s = s_view == VIEW_RADAR ? s_wide : s_small;
     int64_t now = now_ms();
     for (int i = 0; i < s_tg_count; i++) {
@@ -1734,6 +1771,48 @@ static void build_wide(lv_obj_t *scr)
     lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
 }
 
+static void flight_click_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    const settings_t *c = settings_get();
+    char id[12], was[12], t[40];
+    strlcpy(was, c->track_on ? c->track_id : "", sizeof(was));
+    if (!trips_track(s_fl[i].uid, id, sizeof(id))) {
+        return;
+    }
+    if (strcasecmp(was, id) == 0) {
+        if (s_shown_count > 0) {
+            select_idx(0, true);
+        }
+        apply_view(VIEW_DETAIL);      /* tracked already: show it */
+        return;
+    }
+    render_flights();
+    snprintf(t, sizeof(t), LV_SYMBOL_EYE_OPEN " Tracking %s", id);
+    ui_toast(t);
+}
+
+static void build_flights(lv_obj_t *scr)
+{
+    lv_obj_t *r = s_flights_v = box(scr, 0, 0, SCR_W, SCR_H);
+    view_root(r);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(label(r, &font_pl_12, COL_ACCENT, 8, 5), "SAVED FLIGHTS");
+    for (int i = 0; i < TRIPS_MAX; i++) {
+        lv_obj_t *b = s_fl[i].box = box(r, 6 + (i % 2) * 317, 24 + (i / 2) * 46, 311, 42);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(b, 6, 0);
+        lv_obj_add_event_cb(b, flight_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        s_fl[i].id = label_w(b, &font_pl_16, COL_TEXT, 10, 11, 122, LV_TEXT_ALIGN_LEFT);
+        s_fl[i].route = label_w(b, &font_pl_14, COL_ACCENT, 134, 13, 68, LV_TEXT_ALIGN_LEFT);
+        s_fl[i].when = label_w(b, &font_pl_12, COL_DIM, 200, 14, 102, LV_TEXT_ALIGN_RIGHT);
+    }
+    s_fl_none = label_w(r, &font_pl_14, COL_DIM, 0, 78, SCR_W, LV_TEXT_ALIGN_CENTER);
+    lv_label_set_text(s_fl_none, "No saved flights yet");
+    lv_label_set_text(label_w(r, &font_pl_12, COL_DIM, 8, 163, SCR_W - 16, LV_TEXT_ALIGN_LEFT),
+                      "Tap a flight to track it. Add flights at http://esp32flight.local");
+}
+
 static void build_stats(lv_obj_t *scr)
 {
     lv_obj_t *r = s_stats_v = box(scr, 0, 0, SCR_W, SCR_H);
@@ -1797,6 +1876,7 @@ void ui_init(void)
     build_right();
     build_wide(scr);
     build_stats(scr);
+    build_flights(scr);
 
     s_shield = box(lv_layer_top(), 0, 0, SCR_W, SCR_H);
     lv_obj_add_flag(s_shield, LV_OBJ_FLAG_HIDDEN);

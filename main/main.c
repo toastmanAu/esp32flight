@@ -13,6 +13,7 @@
 #include "flight_task.h"
 #include "logos.h"
 #include "settings.h"
+#include "trips.h"
 #include "input_ctl.h"
 #include "tilemap.h"
 #include "ui.h"
@@ -60,6 +61,9 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
     settings_load();
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    trips_init();
+#endif
 
     ESP_ERROR_CHECK(waveshare_esp32_s3_rgb_lcd_init());
 

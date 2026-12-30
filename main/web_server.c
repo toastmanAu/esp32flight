@@ -26,6 +26,7 @@
 #include "airports.h"
 #include "airspace.h"
 #include "flight_task.h"
+#include "trips.h"
 #include "ui.h"
 #include "ui_settings.h"
 #include "flight_model.h"
@@ -34,9 +35,25 @@
 #if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
 #define TRACK_INPUT "<input id='trk_id' placeholder='CX174, CPA174, reg or hex' maxlength='11'>"
 #define TRACK_HELP  "<div class='help'>Follow one flight anywhere in the world, e.g. family on board, by its ticket number, callsign or registration. It stays first in the list, with an eye. Out of reach of any receiver it is moved along its route by estimate. Track again reloads it; Stop returns to the nearest. Applies at once, no restart.</div></div>"
+#define TRIPS_CARD "<div class='cfgcard' style='margin:0 0 14px'><h4>Saved flights</h4><div id='trips'></div>" \
+"<div class='trk' style='margin-top:10px'><input id='tr_id' placeholder='CX174' maxlength='11'>" \
+"<input id='tr_date' type='date' title='Departure date'><input id='tr_time' type='time' title='Departure time'>" \
+"<button type='button' onclick='tripAdd()'>Save</button><span id='tr_err' class='dim'></span></div>" \
+"<div class='help'>Up to 6. With a date, the flight is tracked by itself on that day, from an hour before departure, and stops half an hour after landing. Date and time as on the ticket, local at the airport it leaves from; the time may be left out, but it keeps the same flight of the day before apart. Without a date it is only a shortcut. The display has the same list: swipe to it and tap a flight.</div></div>"
+#define TRIPS_JS "async function trip(b){const r=await fetch('/api/trips',b?{method:'POST',body:JSON.stringify(b)}:{});" \
+"const e=document.getElementById('tr_err');if(!r.ok){e.textContent=await r.text();return false;}if(b)e.textContent='';" \
+"const l=await r.json();document.getElementById('trips').innerHTML=l.map(t=>`<div class='trk' style='margin:6px 0'>" \
+"<b style='min-width:90px'>${t.id}</b><span style='min-width:90px'>${t.route}</span><span class='pill${t.tracked?' on':''}'>${t.when}</span>" \
+"<button type='button' class='ghost' onclick='trip({track:${t.uid}}).then(trkLoad)'>Track now</button>" \
+"<button type='button' class='ghost' onclick='trip({del:${t.uid}})'>Delete</button></div>`).join('')||\"<div class='dim'>none yet</div>\";return true;}" \
+"async function tripAdd(){const v=i=>document.getElementById(i);" \
+"if(await trip({add:v('tr_id').value,date:v('tr_date').value,time:v('tr_time').value})){for(const i of ['tr_id','tr_date','tr_time'])v(i).value='';setTimeout(trip,20000);}}" \
+"trip();setInterval(()=>trip(),15000);"
 #else
 #define TRACK_INPUT "<input id='trk_id' placeholder='callsign, reg or hex' maxlength='11'>"
 #define TRACK_HELP  "<div class='help'>Follow one flight anywhere in the world, e.g. family on board. While it is in the air the screen shows only that flight; Stop returns to your sky. Applies at once, no restart.</div></div>"
+#define TRIPS_CARD
+#define TRIPS_JS
 #endif
 
 static const char *TAG = "web";
@@ -189,6 +206,7 @@ TRACK_INPUT
 "<button type='button' class='ghost' onclick='trkSet(false)'>Stop</button>"
 "<span id='trk_st' class='pill'>off</span></div>"
 TRACK_HELP
+TRIPS_CARD
 "<div class='cards' id='cards'></div>"
 "<div id='map'></div>"
 "<div class='tw'><table><thead><tr><th>Flight</th><th>Airline</th><th>Aircraft</th><th>Route</th>"
@@ -694,6 +712,7 @@ TRACK_HELP
 "await fetch('/api/track',{method:'POST',body:JSON.stringify(on?{id:id,on:true}:{on:false})});trkLoad();setTimeout(trkLoad,9000);}"
 "function trkSel(){const f=((lastd&&lastd.flights)||[]).find(x=>x.hex===selHex);"
 "if(f)document.getElementById('trk_id').value=(f.callsign||f.reg||f.hex).trim();}"
+TRIPS_JS
 "(async()=>{await load();await loadCfg();await trkLoad();})();setInterval(load,5000);setInterval(trkLoad,15000);"
 "async function ota(){const f=document.getElementById('fw').files[0];if(!f)return;"
 "const st=document.getElementById('otastat');st.textContent='uploading...';"
@@ -1505,6 +1524,50 @@ static esp_err_t track_req(httpd_req_t *req)
     return httpd_resp_sendstr(req, out);
 }
 
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* Saved flights: GET -> list; POST {"add":"CX174","date":"2026-12-31","time":"14:05"},
+ * {"del":uid} or {"track":uid} -> the new list */
+static esp_err_t trips_req(httpd_req_t *req)
+{
+    AUTH_GUARD(req);
+    if (req->method == HTTP_POST) {
+        char body[160], id[12];
+        int n = httpd_req_recv(req, body, sizeof(body) - 1);
+        cJSON *root = n > 0 ? cJSON_ParseWithLength(body, n) : NULL;
+        const char *err = NULL;
+        const cJSON *add = cJSON_GetObjectItem(root, "add"), *del = cJSON_GetObjectItem(root, "del"),
+                    *trk = cJSON_GetObjectItem(root, "track");
+        if (cJSON_IsString(add)) {
+            const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(root, "date"));
+            const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(root, "time"));
+            err = trips_add(add->valuestring, d ? d : "", t ? t : "");
+        } else if (cJSON_IsNumber(del) ? !trips_delete((uint16_t)del->valueint)
+                   : cJSON_IsNumber(trk) ? !trips_track((uint16_t)trk->valueint, id, sizeof(id)) : true) {
+            err = "No such flight.";
+        }
+        cJSON_Delete(root);
+        if (err != NULL) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err);
+        }
+    }
+    trip_t t[TRIPS_MAX];
+    int n = trips_list(t);
+    const settings_t *c = settings_get();
+    char out[TRIPS_MAX * 120 + 8] = "[";
+    size_t o = 1;
+    for (int i = 0; i < n; i++) {
+        char when[24];
+        trips_when(&t[i], when, sizeof(when));
+        o += snprintf(out + o, sizeof(out) - o, "%s{\"uid\":%u,\"id\":\"%s\",\"route\":\"%s%s%s\",\"when\":\"%s\",\"tracked\":%s}",
+                      i ? "," : "", t[i].uid, t[i].id, t[i].from, t[i].from[0] ? "-" : "", t[i].to, when,
+                      c->track_on && strcasecmp(c->track_id, t[i].id) == 0 ? "true" : "false");
+    }
+    strlcpy(out + o, "]", sizeof(out) - o);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+#endif
+
 /* learn mode: last physical event seen by the expander poller */
 static esp_err_t input_last_get(httpd_req_t *req)
 {
@@ -1766,6 +1829,10 @@ void web_server_start(void)
         { .uri = "/api/input", .method = HTTP_GET, .handler = input_req },
         { .uri = "/api/input", .method = HTTP_POST, .handler = input_req },
         { .uri = "/api/input/last", .method = HTTP_GET, .handler = input_last_get },
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+        { .uri = "/api/trips", .method = HTTP_GET, .handler = trips_req },
+        { .uri = "/api/trips", .method = HTTP_POST, .handler = trips_req },
+#endif
         { .uri = "/api/track", .method = HTTP_GET, .handler = track_req },
         { .uri = "/api/track", .method = HTTP_POST, .handler = track_req },
 #endif

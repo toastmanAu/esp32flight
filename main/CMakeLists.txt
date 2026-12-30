@@ -15,7 +15,7 @@ if(CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG)
     # 640x180 QSPI strip: own panel/LVGL port and own main-screen layout
     set(BOARD_PORT_SRC "tdlong_port.c")
     set(LVGL_PORT_SRC "")
-    set(UI_SRC "ui_long.c")
+    set(UI_SRC "ui_long.c" "trips.c")
 endif()
 
 idf_component_register(

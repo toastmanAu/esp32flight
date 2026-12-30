@@ -96,4 +96,44 @@ sed -n '/^static int parse_hhmm/,/^}/p' main/ui_settings.c >> "$tmp/hhmm_tests.c
 cc -o "$tmp/hhmm_tests" "$tmp/hhmm_tests.c"
 "$tmp/hhmm_tests"
 
+# ---- dates of saved flights ----
+cat > "$tmp/trip_tests.c" <<'EOF'
+#include "trips_time.h"
+static int fails;
+static void ok(int cond, const char *name)
+{
+    if (!cond) {
+        printf("FAIL trips: %s\n", name);
+        fails++;
+    }
+}
+int main(void)
+{
+    int64_t d, m;
+    bool t;
+    ok(trip_parse("1970-01-01", "", &d, &t) == false, "before our time");
+    ok(trip_parse("2026-12-31", "14:05", &d, &t) && t && d == 1798725900, "date and time");
+    ok(trip_parse("2026-12-31", "", &m, &t) && !t && m == 1798675200, "date only is midnight");
+    ok(trip_parse("2028-02-29", "", &m, &t) && !trip_parse("2027-02-29", "", &m, &t), "leap day");
+    ok(!trip_parse("2026-13-01", "", &m, &t) && !trip_parse("2026-12-31", "24:00", &m, &t) &&
+       !trip_parse("31/12/2026", "", &m, &t) && !trip_parse("2026-12-31", "2pm", &m, &t), "nonsense");
+    trip_parse("2026-12-31", "", &m, &t);
+    ok(trip_begin(d, true) == d - 3600 && trip_begin(m, false) == m, "begins");
+    /* 14:05 flight of 7 h, 6000 km: seen at 17:00 after 2500 km is the one */
+    ok(!trip_other_day(d + 3 * TRIP_H, 2500, d, true), "right one, under way");
+    ok(!trip_other_day(d, 5, d, true), "right one, just off");
+    ok(!trip_other_day(d + 9 * TRIP_H, 1000, d, true), "right one, late");
+    ok(trip_other_day(d - 1 * TRIP_H, 5500, d, true), "earlier one, about to land");
+    ok(trip_other_day(d + 24 * TRIP_H, 100, d, true), "next day's");
+    ok(trip_other_day(m + 60, 3500, m, false), "last night's, seen at midnight");
+    ok(!trip_other_day(m + 23 * TRIP_H, 100, m, false), "late evening, no time given");
+    if (fails == 0) {
+        printf("trips: all ok\n");
+    }
+    return fails;
+}
+EOF
+cc -Wall -I main -o "$tmp/trip_tests" "$tmp/trip_tests.c"
+"$tmp/trip_tests"
+
 echo "host tests passed"

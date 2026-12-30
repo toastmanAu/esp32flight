@@ -43,6 +43,7 @@
 #include "airspace.h"
 #include "regcountry.h"
 #include "trails.h"
+#include "trips.h"
 #include "tz.h"
 #include "waveshare_rgb_lcd_port.h"
 #include "ui.h"
@@ -705,49 +706,98 @@ void flight_task_track_now(void)
 
 #if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
 /* CX174, as on a ticket, to the callsign CPA174 */
-static void track_radio_callsign(bool again)
+static bool radio_callsign(const char *id, char *out, size_t n)
 {
-    static char done[sizeof(((settings_t *)0)->track_id)];
-    settings_t *c = settings_get();
-    char id[sizeof(done)], url[80];
-    strlcpy(id, c->track_id, sizeof(id));
-    if (!again && strcmp(id, done) == 0) {
-        return;
-    }
-    strlcpy(done, id, sizeof(done));
+    char url[80];
     if (strlen(id) < 3 || !isdigit((unsigned char)id[2])) {
-        return;
+        return false;
     }
     for (const char *p = id; *p; p++) {
         if (!isalnum((unsigned char)*p)) {
-            return;
+            return false;
         }
     }
     char *buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
     if (buf == NULL) {
-        return;
+        return false;
     }
+    bool ok = false;
     snprintf(url, sizeof(url), "https://api.adsbdb.com/v0/callsign/%s", id);
     if (http_get_to_buffer_t(url, buf, 4096, NULL, 6000) == ESP_OK) {
         cJSON *j = cJSON_Parse(buf);
         const cJSON *cs = cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetObjectItem(j, "response"),
                                                                   "flightroute"), "callsign_icao");
-        if (cJSON_IsString(cs) && cs->valuestring[0] && strlen(cs->valuestring) < CALLSIGN_LEN &&
-            strcmp(c->track_id, id) == 0) {
-            ESP_LOGI(TAG, "tracking %s as %s", id, cs->valuestring);
-            strlcpy(c->track_id, cs->valuestring, sizeof(c->track_id));
-            strlcpy(done, c->track_id, sizeof(done));
-            settings_save();
+        ok = cJSON_IsString(cs) && cs->valuestring[0] && strlen(cs->valuestring) < CALLSIGN_LEN;
+        if (ok) {
+            strlcpy(out, cs->valuestring, n);
         }
         cJSON_Delete(j);
     }
     free(buf);
+    return ok;
+}
+
+static void track_radio_callsign(bool again)
+{
+    static char done[sizeof(((settings_t *)0)->track_id)];
+    settings_t *c = settings_get();
+    char id[sizeof(done)], cs[CALLSIGN_LEN];
+    strlcpy(id, c->track_id, sizeof(id));
+    if (!again && strcmp(id, done) == 0) {
+        return;
+    }
+    strlcpy(done, id, sizeof(done));
+    if (radio_callsign(id, cs, sizeof(cs)) && strcmp(c->track_id, id) == 0) {
+        ESP_LOGI(TAG, "tracking %s as %s", id, cs);
+        strlcpy(c->track_id, cs, sizeof(c->track_id));
+        strlcpy(done, cs, sizeof(done));
+        settings_save();
+        trips_rename(id, cs);
+    }
+}
+
+/* Callsign, route and departure time zone of a saved flight, one a poll */
+static void trips_lookup(void)
+{
+    trip_t t;
+    if (!trips_next_lookup(&t)) {
+        return;
+    }
+    char cs[CALLSIGN_LEN];
+    if (radio_callsign(t.id, cs, sizeof(cs))) {
+        strlcpy(t.id, cs, sizeof(t.id));
+    }
+    const route_info_t *rt = routes_get_cached(t.id);
+    if (rt == NULL && strchr(t.id, '-') == NULL) {
+        rt = routes_fetch(t.id, 0, 0, false, -1, 0, 0);
+    }
+    int off = 0;
+    bool ok = false;
+    if (rt != NULL && rt->valid) {
+        const airport_t *o = &rt->origin, *d = &rt->destination;
+        strlcpy(t.from, o->iata[0] ? o->iata : o->icao, sizeof(t.from));
+        strlcpy(t.to, d->iata[0] ? d->iata : d->icao, sizeof(t.to));
+        ok = tz_offset_for(o->icao, o->lat, o->lon, &off);
+    }
+    ESP_LOGI(TAG, "saved flight %s: %s-%s, UTC%+d min%s", t.id, t.from, t.to, off / 60, ok ? "" : " (unknown)");
+    trips_looked(t.uid, t.id, t.from, t.to, ok, off);
 }
 
 static bool track_match(const aircraft_t *ac, const char *id)
 {
     return strcasecmp(ac->callsign, id) == 0 || strcasecmp(ac->reg, id) == 0 ||
            strcasecmp(ac->hex, id) == 0;
+}
+
+/* A saved flight for today, and this is yesterday's still on its way? */
+static bool track_other_day(const char *id, const aircraft_t *ac)
+{
+    if (ac->on_ground || !ac->has_pos) {
+        return false;
+    }
+    const route_info_t *rt = routes_get_cached(ac->callsign[0] ? ac->callsign : id);
+    return rt != NULL && rt->valid &&
+           trips_other_day(id, geo_haversine_km(rt->origin.lat, rt->origin.lon, ac->lat, ac->lon));
 }
 
 /* The tracked flight is shown next to the normal sky, not instead of it.
@@ -757,8 +807,11 @@ static void track_poll(const aircraft_list_t *list, bool list_ok, double lat, do
     static int64_t next_ms;
     static int misses;
     static bool live;          /* in sight, as far as the screen knows */
+    static int last_alt;       /* 0: not seen in the air */
     static char last[sizeof(((settings_t *)0)->track_id)];
     const settings_t *c = settings_get();
+    trips_tick();
+    trips_lookup();
     bool on = c->track_on && c->track_id[0] != '\0';
     if (on) {
         track_radio_callsign(s_track_now);
@@ -773,12 +826,14 @@ static void track_poll(const aircraft_list_t *list, bool list_ok, double lat, do
             found = asked = true;
         }
     }
+    found = found && !track_other_day(id, &ac);
     bool changed = strcmp(id, last) != 0;
     if (changed || s_track_now) {
         s_track_now = false;
         strlcpy(last, id, sizeof(last));
         next_ms = 0;
         misses = 0;
+        last_alt = changed ? 0 : last_alt;
     }
     if (changed && !found) {
         /* onto the screen with this cycle's redraw; finding it takes several
@@ -793,7 +848,7 @@ static void track_poll(const aircraft_list_t *list, bool list_ok, double lat, do
     if (on) {
         if (!found && now >= next_ms) {
             vTaskDelay(pdMS_TO_TICKS(1100));   /* the list was just asked for */
-            found = flight_fetch_track(id, lat, lon, &ac) == ESP_OK;
+            found = flight_fetch_track(id, lat, lon, &ac) == ESP_OK && !track_other_day(id, &ac);
             asked = true;
         }
         if (found) {
@@ -809,6 +864,12 @@ static void track_poll(const aircraft_list_t *list, bool list_ok, double lat, do
         }
         if (found || (asked && misses >= 3)) {
             track_events(id, found ? &ac : NULL);
+            bool in_air = found && !ac.on_ground && ac.alt_baro_ft > 0;
+            if (in_air) {
+                last_alt = ac.alt_baro_ft;
+            }
+            /* down when it says so, or lost low */
+            trips_seen(id, in_air, found ? ac.on_ground : last_alt > 0 && last_alt < 2500);
         } else if (live) {
             return;            /* an answer or two missing means nothing */
         }
