@@ -9,6 +9,7 @@
 #include "geo_math.h"
 #include "lvgl.h"
 
+LV_FONT_DECLARE(font_pl_10);
 LV_FONT_DECLARE(font_pl_14);
 LV_FONT_DECLARE(font_pl_16);
 LV_FONT_DECLARE(font_pl_20);
@@ -20,7 +21,6 @@ LV_FONT_DECLARE(font_pl_20);
 #define C_ACC    lv_color_hex(0x4aa8ff)
 #define C_SEL    lv_color_hex(0xff5a36)
 #define C_MIL    lv_color_hex(0xffd166)
-#define R_MAX    104          /* pixels from centre to the range ring */
 #define HOLD_US  30000000LL   /* a tapped flight stays selected this long */
 
 static flight_t s_f[MAX_FLIGHTS];
@@ -31,9 +31,11 @@ static float s_lat, s_lon;
 static int s_off;
 static const char *s_problem = "offline";
 static route_t s_route;
+static lv_img_dsc_t s_map = { .header = { .cf = LV_IMG_CF_TRUE_COLOR, .w = MAP_PX, .h = MAP_PX },
+                              .data_size = MAP_PX * MAP_PX * 2 };
 
 static lv_obj_t *s_views[VIEW_COUNT], *s_msg, *s_msg_t, *s_msg_x, *s_qr;
-static lv_obj_t *s_r_cs, *s_r_info, *s_r_range;
+static lv_obj_t *s_r_cs, *s_r_info, *s_r_range, *s_r_osm;
 static lv_obj_t *s_d_arc, *s_d_cs, *s_d_type, *s_d_route, *s_d_city, *s_d_alt, *s_d_gs, *s_d_dist;
 static lv_obj_t *s_c_time, *s_c_date, *s_c_near;
 
@@ -81,13 +83,19 @@ static void screen_pos(const flight_t *f, int *x, int *y)
     *y = 120 - (int)lroundf(n * k);
 }
 
+static bool light(void)
+{
+    return s_map.data != NULL && g_cfg.map == MAP_LIGHT;
+}
+
 static lv_color_t alt_col(const flight_t *f)
 {
     if (f->military) {
-        return C_MIL;
+        return light() ? lv_color_hex(0x8a5a00) : C_MIL;
     }
     /* green on the deck, through blue, to violet at cruise */
-    return lv_color_hsv_to_rgb(100 + LV_CLAMP(0, f->alt_ft, 40000) * 190 / 40000, 70, 100);
+    return lv_color_hsv_to_rgb(100 + LV_CLAMP(0, f->alt_ft, 40000) * 190 / 40000,
+                               light() ? 100 : 70, light() ? 60 : 100);
 }
 
 static void draw_plane(lv_draw_ctx_t *dc, const lv_area_t *o, const flight_t *f, int x, int y, bool s)
@@ -103,11 +111,14 @@ static void draw_plane(lv_draw_ctx_t *dc, const lv_area_t *o, const flight_t *f,
     lv_draw_line_dsc_init(&d);
     d.color = s ? C_SEL : alt_col(f);
     d.round_start = d.round_end = 1;
-    for (int i = 0; i < 5; i++) {
-        d.width = i == 0 ? 3 : 2;
+    /* over a map, first a wider outline to set it off */
+    lv_color_t col = d.color;
+    for (int i = s_map.data != NULL ? 0 : 5; i < 10; i++) {
+        d.color = i >= 5 ? col : light() ? lv_color_white() : C_BG;
+        d.width = (i % 5 == 0 ? 3 : 2) + (i < 5 ? 3 : 0);
         lv_point_t p[2];
         for (int j = 0; j < 2; j++) {
-            float fw = g[i][2 * j] * k, rt = g[i][2 * j + 1] * k;
+            float fw = g[i % 5][2 * j] * k, rt = g[i % 5][2 * j + 1] * k;
             p[j].x = o->x1 + x + (int)lroundf(fw * sn + rt * cs);
             p[j].y = o->y1 + y + (int)lroundf(-fw * cs + rt * sn);
         }
@@ -121,16 +132,22 @@ static void radar_draw(lv_event_t *e)
     lv_area_t o;
     lv_obj_get_coords(lv_event_get_target(e), &o);
     const lv_point_t c = { o.x1 + 120, o.y1 + 120 };
+    if (s_map.data != NULL) {
+        lv_draw_img_dsc_t m;
+        lv_draw_img_dsc_init(&m);
+        lv_draw_img(dc, &m, &o, &s_map);
+    }
+    lv_color_t ring = s_map.data == NULL ? C_RING : lv_color_hex(light() ? 0x7a9aa8 : 0x3f8a6c);
     lv_draw_arc_dsc_t a;
     lv_draw_arc_dsc_init(&a);
-    a.color = C_RING;
+    a.color = ring;
     a.width = 1;
     for (int i = 1; i <= 3; i++) {
         lv_draw_arc(dc, &a, &c, R_MAX * i / 3, 0, 360);
     }
     lv_draw_line_dsc_t l;
     lv_draw_line_dsc_init(&l);
-    l.color = C_RING;
+    l.color = ring;
     l.width = 1;
     const lv_point_t h[2] = { { c.x - R_MAX, c.y }, { c.x + R_MAX, c.y } };
     const lv_point_t v[2] = { { c.x, c.y - R_MAX }, { c.x, c.y + R_MAX } };
@@ -174,6 +191,7 @@ static void render(void)
         snprintf(b, sizeof(b), LV_SYMBOL_WARNING " %s", s_problem);
     }
     set(s_r_range, b);
+    (f != NULL ? lv_obj_clear_flag : lv_obj_add_flag)(s_r_cs, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_style_text_color(s_r_range, s_problem ? C_SEL : C_DIM, 0);
 
     time_t t = time(NULL);
@@ -339,7 +357,8 @@ static lv_obj_t *page(void)
 static void pill(lv_obj_t *l)
 {
     lv_obj_set_style_bg_color(l, C_BG, 0);
-    lv_obj_set_style_bg_opa(l, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_80, 0);
+    lv_obj_set_style_radius(l, 6, 0);
 }
 
 void ui_init(void)
@@ -355,8 +374,12 @@ void ui_init(void)
     lv_obj_t *p = s_views[VIEW_RADAR];
     lv_obj_add_event_cb(p, radar_draw, LV_EVENT_DRAW_MAIN_END, NULL);
     s_r_range = lbl(p, &lv_font_montserrat_12, C_DIM, 18, 80);
-    s_r_cs = lbl(p, &font_pl_16, C_TEXT, 184, 110);
+    s_r_cs = lbl(p, &font_pl_16, C_TEXT, 182, 110);
     s_r_info = lbl(p, &font_pl_14, C_DIM, 204, 90);
+    s_r_osm = lbl(p, &font_pl_10, C_DIM, 34, 98);
+    set(s_r_osm, "\u00A9 OpenStreetMap");
+    pill(s_r_osm);
+    lv_obj_add_flag(s_r_osm, LV_OBJ_FLAG_HIDDEN);
     pill(s_r_cs);
     pill(s_r_info);
 
@@ -445,6 +468,14 @@ void ui_set_flights(const flight_t *f, int n, int64_t now_us)
         strlcpy(s_sel, s_f[0].hex, sizeof(s_sel));
     }
     render();
+    lv_obj_invalidate(s_views[VIEW_RADAR]);
+}
+
+void ui_set_map(const void *px)
+{
+    s_map.data = px;
+    (px != NULL ? lv_obj_clear_flag : lv_obj_add_flag)(s_r_osm, LV_OBJ_FLAG_HIDDEN);
+    pill(s_r_range);
     lv_obj_invalidate(s_views[VIEW_RADAR]);
 }
 

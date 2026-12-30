@@ -6,6 +6,8 @@
 #include <stdint.h>
 
 #define MAX_FLIGHTS 24
+#define R_MAX    104          /* pixels from centre to the range ring */
+#define MAP_PX   240
 
 typedef struct {
     char  hex[8], callsign[10], reg[12], type[8];
@@ -31,7 +33,10 @@ typedef struct {
     bool  metric;                /* m, km/h instead of ft, kt */
     bool  fixed_loc;
     float lat, lon;
+    int   map;                   /* MAP_*; since 0.2 */
 } config_t;
+
+enum { MAP_OFF, MAP_DARK, MAP_LIGHT };
 
 extern config_t g_cfg;
 
@@ -52,10 +57,18 @@ void net_portal(void);           /* setup access point; never returns */
 void net_web_start(void);        /* settings page on the home network */
 
 /* flights.c; all blocking */
+typedef void (*chunk_fn)(const char *d, int n, void *ctx);
+/* HTTP status, or -1. *keep holds the open connection between calls */
+int  http_stream(const char *url, chunk_fn fn, void *ctx, void **keep);
+void http_close(void **keep);
 bool flights_locate(float *lat, float *lon, int *utc_offset_s);
 int  flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max);
 /* false on a transport problem (try again), true with r->valid otherwise */
 bool flights_route(const flight_t *f, route_t *r);
+
+/* map.c */
+const void *map_ready(float lat, float lon);              /* the stored picture, or NULL */
+bool map_build(float lat, float lon);                     /* blocking; map_ready's is gone meanwhile */
 
 /* ui.c; call with the board lock held */
 enum { VIEW_RADAR, VIEW_DETAIL, VIEW_CLOCK, VIEW_COUNT };
@@ -64,6 +77,7 @@ void ui_message(const char *title, const char *text);    /* NULL: back to views 
 void ui_portal(const char *ssid, const char *pass);
 void ui_set_home(float lat, float lon, int utc_offset_s);
 void ui_set_flights(const flight_t *f, int n, int64_t now_us);
+void ui_set_map(const void *px);                          /* NULL: none */
 void ui_set_route(const route_t *r);
 void ui_set_status(const char *problem);                  /* NULL: all well */
 void ui_next_view(int dir);

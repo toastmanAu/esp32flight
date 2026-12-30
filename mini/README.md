@@ -1,0 +1,82 @@
+# esp32flight mini
+
+A small flight radar for the round Sunton ESP32-2424S012: live aircraft around
+you on a real map, on a 240x240 display. It is a separate, much smaller firmware
+that borrows the fonts and geometry code of [esp32flight](../README.md).
+
+![Radar on the dark and light map, flight details, clock](docs/views.png)
+
+*Simulator pictures with made-up traffic.*
+
+## Hardware
+
+Sunton **ESP32-2424S012** with touch: ESP32-C3, 4 MB flash, no PSRAM, GC9A01
+display, CST816D touch. The pins are at the top of [`main/board.c`](main/board.c).
+
+## Build and flash
+
+Needs [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) 5.5.
+
+```sh
+cd mini
+idf.py -p /dev/ttyACM0 flash
+```
+
+This replaces what is on the board. To be able to go back, save it first:
+
+```sh
+esptool.py -p /dev/ttyACM0 read_flash 0 0x400000 backup.bin
+```
+
+## Set up
+
+1. Scan the QR code on the display to join the board's own Wi-Fi. The password
+   is new at every start.
+2. The setup page opens by itself; if not, go to `http://192.168.4.1`.
+3. Pick your 2.4 GHz network, enter its password and save.
+
+The same page is later available on your home network, at the address the display
+shows while starting. It has no password, so anyone on that network can change
+the settings; it never shows the Wi-Fi password.
+
+| Setting | |
+|---|---|
+| Radar range | 10 to 250 km. At 40 to 60 km there is less crowding |
+| Units | feet and knots, or metres and km/h |
+| Map | dark, light or off |
+| Latitude, longitude | leave empty to be found by internet address, which can be many km out |
+
+## Use
+
+| | |
+|---|---|
+| Swipe left or right, or press BOOT | next view: radar, flight details, clock |
+| Tap an aircraft on the radar | select it for 30 seconds; otherwise the nearest is |
+| Tap the flight details | next aircraft |
+| Hold BOOT for 5 seconds | forget the Wi-Fi and set up again |
+
+On the radar, the colour is the altitude, from green when low to violet at cruise.
+Military aircraft are yellow (brown on the light map) and the selected one is
+orange. The ring around the flight details is the progress along the route.
+
+"offline" means there is no Wi-Fi; "no data" means the Wi-Fi works but the
+aircraft services do not answer. Both clear by themselves.
+
+## How it fits
+
+- Aircraft are parsed one at a time as the answer arrives, and the nearest 24 are kept.
+- Map tiles are unpacked row by row while they download, scaled to the radar and
+  stored in a flash partition. A new map is only fetched when the location, range
+  or map style changes.
+
+## Data
+
+| | |
+|---|---|
+| Aircraft | [adsb.fi](https://adsb.fi), every 10 seconds (personal, non-commercial use); [adsb.lol](https://adsb.lol) as a stand-in |
+| Routes | [adsbdb.com](https://www.adsbdb.com) |
+| Map | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) |
+| Location and time zone | [ip-api.com](https://ip-api.com) |
+
+These services see your internet address, and the aircraft and map services also
+the area you are looking at.

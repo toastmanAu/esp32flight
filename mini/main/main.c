@@ -70,6 +70,12 @@ static void data_task(void *arg)
     board_unlock();
 
     int64_t next = 0, route_retry = 0, last_ok = INT64_MIN / 2;
+    int64_t map_next = 0;
+    int map_wait_s = 600;
+    const void *map = g_cfg.map ? map_ready(lat, lon) : NULL;
+    board_lock(-1);
+    ui_set_map(map);
+    board_unlock();
     for (;;) {
         int64_t now = esp_timer_get_time();
         flight_t sel;
@@ -88,6 +94,17 @@ static void data_task(void *arg)
             ESP_LOGI(TAG, "heap free %u, lowest %u, largest block %u",
                      (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
+        /* after the first traffic; on trouble ever more rarely */
+        if (g_cfg.map && map == NULL && net_connected() && esp_timer_get_time() >= map_next) {
+            if (map_build(lat, lon)) {
+                map = map_ready(lat, lon);
+                board_lock(-1);
+                ui_set_map(map);
+                board_unlock();
+            }
+            map_next = esp_timer_get_time() + map_wait_s * 1000000LL;
+            map_wait_s = map_wait_s < 20000 ? map_wait_s * 2 : map_wait_s;
         }
         board_lock(-1);
         bool have = ui_selected(&sel);

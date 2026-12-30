@@ -28,12 +28,12 @@ static char s_found[12][33];      /* networks for the setup page */
 
 void config_load(void)
 {
-    g_cfg = (config_t){ .radius_km = 60 };
+    g_cfg = (config_t){ .radius_km = 60, .map = MAP_DARK };
     nvs_handle_t h;
     if (nvs_open("mini", NVS_READONLY, &h) == ESP_OK) {
-        config_t c;
+        config_t c = g_cfg;
         size_t n = sizeof(c);
-        if (nvs_get_blob(h, "cfg", &c, &n) == ESP_OK && n == sizeof(c)) {
+        if (nvs_get_blob(h, "cfg", &c, &n) == ESP_OK && n >= offsetof(config_t, map)) {
             g_cfg = c;
         }
         nvs_close(h);
@@ -132,7 +132,7 @@ static const char *esc(const char *s, char *out, size_t n)
 
 static esp_err_t page_get(httpd_req_t *r)
 {
-    char b[520], e[200];
+    char b[640], e[200];
     httpd_resp_set_type(r, "text/html; charset=utf-8");
     httpd_resp_sendstr_chunk(r,
         "<!doctype html><meta name=viewport content='width=device-width'><title>Flight radar</title>"
@@ -151,8 +151,10 @@ static esp_err_t page_get(httpd_req_t *r)
     snprintf(b, sizeof(b),
         "</datalist><label>Password<input name=pass type=password maxlength=64 placeholder='%s'></label>"
         "<label>Radar range, km<input name=radius type=number min=10 max=250 value=%d></label>"
-        "<label>Units<select name=metric><option value=0>feet, knots<option value=1%s>metres, km/h</select></label>",
-        g_cfg.ssid[0] ? "unchanged" : "", g_cfg.radius_km, g_cfg.metric ? " selected" : "");
+        "<label>Units<select name=metric><option value=0>feet, knots<option value=1%s>metres, km/h</select></label>"
+        "<label>Map<select name=map><option value=1>dark<option value=2%s>light<option value=0%s>off</select></label>",
+        g_cfg.ssid[0] ? "unchanged" : "", g_cfg.radius_km, g_cfg.metric ? " selected" : "",
+        g_cfg.map == MAP_LIGHT ? " selected" : "", g_cfg.map == MAP_OFF ? " selected" : "");
     httpd_resp_sendstr_chunk(r, b);
     char la[16] = "", lo[16] = "";
     if (g_cfg.fixed_loc) {
@@ -163,7 +165,8 @@ static esp_err_t page_get(httpd_req_t *r)
         "<label>Latitude <small>(empty: found from your internet address)</small>"
         "<input name=lat inputmode=text value='%s'></label><label>Longitude<input name=lon value='%s'></label>"
         "<button>Save and restart</button></form><small>Flight data: <a href=https://adsb.fi>adsb.fi</a>, "
-        "<a href=https://adsb.lol>adsb.lol</a></small>", la, lo);
+        "<a href=https://adsb.lol>adsb.lol</a><br>Map: &copy; "
+        "<a href=https://www.openstreetmap.org/copyright>OpenStreetMap contributors</a></small>", la, lo);
     httpd_resp_sendstr_chunk(r, b);
     return httpd_resp_sendstr_chunk(r, NULL);
 }
@@ -233,6 +236,9 @@ static esp_err_t save_post(httpd_req_t *r)
     }
     field(body, "metric", v, sizeof(v));
     c.metric = v[0] == '1';
+    if (field(body, "map", v, sizeof(v))) {
+        c.map = v[0] == '2' ? MAP_LIGHT : v[0] == '0' ? MAP_OFF : MAP_DARK;
+    }
     field(body, "lat", v, sizeof(v));
     field(body, "lon", w, sizeof(w));
     c.lat = strtof(v, NULL);

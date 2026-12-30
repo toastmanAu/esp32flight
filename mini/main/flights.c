@@ -16,12 +16,10 @@
 
 static const char *TAG = "flights";
 
-typedef void (*chunk_fn)(const char *d, int n, void *ctx);
-
 /* HTTP status, or -1 when the transfer failed or broke off. With keep the
  * connection stays open for the next call: a TLS handshake takes the C3
  * several seconds. */
-static int http_stream(const char *url, chunk_fn fn, void *ctx, esp_http_client_handle_t *keep)
+int http_stream(const char *url, chunk_fn fn, void *ctx, void **keep)
 {
     const esp_http_client_config_t c = {
         .url = url, .timeout_ms = 10000, .buffer_size = 1024,
@@ -66,6 +64,14 @@ out:
         *keep = h;
     }
     return status;
+}
+
+void http_close(void **keep)
+{
+    if (*keep != NULL) {
+        esp_http_client_cleanup(*keep);
+        *keep = NULL;
+    }
 }
 
 typedef struct { char *p; int len, cap; } buf_t;
@@ -220,7 +226,7 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
         { "https://api.adsb.lol/v2/point/%.3f/%.3f/%d", 180 },
     };
     static int64_t due[2];
-    static esp_http_client_handle_t conn;    /* to src[0] */
+    static void *conn;                          /* to src[0] */
     parser_t *p = malloc(sizeof(*p));
     if (p == NULL) {
         return -1;
