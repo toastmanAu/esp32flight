@@ -33,12 +33,17 @@ static lv_point_t s_press;
 static float s_lat, s_lon;
 static int s_off;
 static const char *s_problem = "offline";
-static route_t s_route;
+static route_t s_route, s_fol_route;     /* of the selected and the followed flight */
+static flight_t s_fol;                    /* the followed one as last seen */
 static lv_img_dsc_t s_map = { .header = { .cf = LV_IMG_CF_TRUE_COLOR, .w = MAP_PX, .h = MAP_PX },
                               .data_size = MAP_PX * MAP_PX * 2 };
+static lv_img_dsc_t s_rmap;               /* of the route s_rmap_who flies */
+static const lv_img_dsc_t *s_bg = &s_map; /* what is being drawn on */
+static char s_rmap_who[10];
 
 static lv_obj_t *s_views[VIEW_COUNT], *s_msg, *s_msg_t, *s_msg_x, *s_qr;
 static lv_obj_t *s_r_cs, *s_r_info, *s_r_top, *s_r_range;
+static lv_obj_t *s_t_cs, *s_t_osm, *s_t_left, *s_t_sub;
 static lv_obj_t *s_d_arc, *s_d_cs, *s_d_type, *s_d_route, *s_d_city, *s_d_alt, *s_d_gs, *s_d_dist;
 static lv_obj_t *s_c_time, *s_c_date, *s_c_near;
 
@@ -51,6 +56,9 @@ static const flight_t *sel(void)
     }
     return NULL;
 }
+
+static void set(lv_obj_t *l, const char *t);
+static void redraw_route(void);
 
 static bool followed(const flight_t *f)
 {
@@ -95,7 +103,7 @@ static void screen_pos(const flight_t *f, int *x, int *y)
 
 static bool light(void)
 {
-    return s_map.data != NULL && g_cfg.map == MAP_LIGHT;
+    return s_bg->data != NULL && g_cfg.map == MAP_LIGHT;
 }
 
 static lv_color_t alt_col(const flight_t *f)
@@ -123,7 +131,7 @@ static void draw_plane(lv_draw_ctx_t *dc, const lv_area_t *o, const flight_t *f,
     d.round_start = d.round_end = 1;
     /* over a map, first a wider outline to set it off */
     lv_color_t col = d.color;
-    for (int i = s_map.data != NULL ? 0 : 5; i < 10; i++) {
+    for (int i = s_bg->data != NULL ? 0 : 5; i < 10; i++) {
         d.color = i >= 5 ? col : light() ? lv_color_white() : C_BG;
         d.width = (i % 5 == 0 ? 3 : 2) + (i < 5 ? 3 : 0);
         lv_point_t p[2];
@@ -207,13 +215,14 @@ static void redraw_radar(void)
 }
 
 /* small text with an outline, readable on any map */
-static void draw_name(lv_draw_ctx_t *dc, const lv_area_t *o, const lv_area_t *at, const char *t)
+static void draw_name(lv_draw_ctx_t *dc, const lv_area_t *o, const lv_area_t *at, const char *t,
+                      const lv_font_t *font)
 {
     static const int8_t off[5][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }, { 0, 0 } };
     lv_draw_label_dsc_t d;
     lv_draw_label_dsc_init(&d);
-    d.font = &font_pl_10;
-    for (int i = s_map.data != NULL ? 0 : 4; i < 5; i++) {
+    d.font = font;
+    for (int i = s_bg->data != NULL ? 0 : 4; i < 5; i++) {
         lv_area_t a = *at;
         lv_area_move(&a, o->x1 + off[i][0], o->y1 + off[i][1]);
         d.color = (i == 4) != light() ? C_TEXT : C_BG;
@@ -227,6 +236,7 @@ static void radar_draw(lv_event_t *e)
     lv_area_t o;
     lv_obj_get_coords(lv_event_get_target(e), &o);
     const lv_point_t c = { o.x1 + 120, o.y1 + 120 };
+    s_bg = &s_map;
     if (s_map.data != NULL) {
         lv_draw_img_dsc_t m;
         lv_draw_img_dsc_init(&m);
@@ -258,7 +268,7 @@ static void radar_draw(lv_event_t *e)
         { { 116, 2, 126, 14 }, "N" }, { { 228, 114, 238, 126 }, "E" },
         { { 117, 225, 127, 237 }, "S" }, { { 4, 114, 16, 126 }, "W" } };
     for (int i = 0; i < 4; i++) {
-        draw_name(dc, &o, &side[i].at, side[i].t);
+        draw_name(dc, &o, &side[i].at, side[i].t, &font_pl_10);
     }
 
     for (int pass = 0; pass < 2; pass++) {       /* the selected one on top */
@@ -269,12 +279,148 @@ static void radar_draw(lv_event_t *e)
                 continue;
             }
             if (s_at[i].named) {
-                draw_name(dc, &o, &s_at[i].name, s_f[i].callsign);
+                draw_name(dc, &o, &s_at[i].name, s_f[i].callsign, &font_pl_10);
             }
             if ((x - 120) * (x - 120) + (y - 120) * (y - 120) < 122 * 122) {
                 draw_plane(dc, &o, &s_f[i], x, y, s);
             }
         }
+    }
+}
+
+/* The route view: worked out once per picture, like the radar */
+#define ROUTE_PTS 25
+static struct {
+    bool valid, plane, guess;     /* guess: out of sight, moved on at its last speed */
+    route_t r;
+    lv_point_t line[ROUTE_PTS], from, to;
+    int done;                     /* points of the line already flown */
+    flight_t f;
+    int x, y;
+    float left_km;
+} s_t;
+
+static void lay_out_route(void)
+{
+    const flight_t *f = sel();
+    memset(&s_t, 0, sizeof(s_t));
+    if (f == NULL && g_cfg.follow[0] && strcmp(s_fol.callsign, g_cfg.follow) == 0) {
+        f = &s_fol;
+        s_t.guess = true;
+    }
+    if (f == NULL) {
+        return;
+    }
+    const route_t *r = strcmp(s_route.callsign, f->callsign) == 0 && s_route.valid ? &s_route :
+                       strcmp(s_fol_route.callsign, f->callsign) == 0 ? &s_fol_route : NULL;
+    if (r == NULL || !r->valid) {
+        return;
+    }
+    s_t.valid = true;
+    s_t.r = *r;
+    s_t.f = *f;
+    double total = geo_haversine_km(r->from_lat, r->from_lon, r->to_lat, r->to_lon), la = f->lat, lo = f->lon;
+    double p = geo_progress(r->from_lat, r->from_lon, r->to_lat, r->to_lon, la, lo);
+    if (s_t.guess && !f->ground && total > 1) {
+        p += f->gs_kts * 1.852 * ((esp_timer_get_time() - f->fix_us) / 3.6e9) / total;
+        p = p > 0.99 ? 0.99 : p;
+        geo_gc_point(r->from_lat, r->from_lon, r->to_lat, r->to_lon, p, &la, &lo);
+        s_t.f.track_deg = geo_bearing_deg(la, lo, r->to_lat, r->to_lon);
+    }
+    s_t.left_km = geo_haversine_km(la, lo, r->to_lat, r->to_lon);
+    route_view_t v;
+    route_view(r, &v);
+    int x, y;
+    for (int i = 0; i < ROUTE_PTS; i++) {
+        double a, b, at = i / (ROUTE_PTS - 1.0);
+        geo_gc_point(r->from_lat, r->from_lon, r->to_lat, r->to_lon, at, &a, &b);
+        route_xy(&v, a, b, &x, &y);
+        s_t.line[i] = (lv_point_t){ x, y };
+        s_t.done = at <= p ? i : s_t.done;
+    }
+    s_t.from = s_t.line[0];
+    s_t.to = s_t.line[ROUTE_PTS - 1];
+    route_xy(&v, la, lo, &s_t.x, &s_t.y);
+}
+
+static void route_draw(lv_event_t *e)
+{
+    static const lv_img_dsc_t none;
+    lv_draw_ctx_t *dc = lv_event_get_draw_ctx(e);
+    lv_area_t o;
+    lv_obj_get_coords(lv_event_get_target(e), &o);
+    if (!s_t.valid) {
+        return;
+    }
+    s_bg = s_rmap.data != NULL && strcmp(s_rmap_who, s_t.r.callsign) == 0 ? &s_rmap : &none;
+    if (s_bg->data != NULL) {
+        lv_draw_img_dsc_t m;
+        lv_draw_img_dsc_init(&m);
+        lv_draw_img(dc, &m, &o, s_bg);
+    }
+    lv_draw_line_dsc_t l;
+    lv_draw_line_dsc_init(&l);
+    l.round_start = l.round_end = 1;
+    for (int i = 0; i + 1 < ROUTE_PTS; i++) {
+        lv_point_t a = { o.x1 + s_t.line[i].x, o.y1 + s_t.line[i].y };
+        lv_point_t b = { o.x1 + s_t.line[i + 1].x, o.y1 + s_t.line[i + 1].y };
+        bool flown = i < s_t.done;
+        l.color = flown ? C_ACC : light() ? lv_color_hex(0x40506a) : C_DIM;
+        l.width = flown ? 3 : 2;
+        if (flown || i % 2 == 0) {        /* the rest is dashed */
+            lv_draw_line(dc, &l, &a, &b);
+        }
+    }
+    const lv_point_t *end[2] = { &s_t.from, &s_t.to };
+    const char *code[2] = { s_t.r.from, s_t.r.to };
+    lv_draw_rect_dsc_t d;
+    lv_draw_rect_dsc_init(&d);
+    d.bg_color = C_ACC;
+    d.radius = LV_RADIUS_CIRCLE;
+    d.border_color = light() ? lv_color_white() : C_BG;
+    d.border_width = 1;
+    for (int i = 0; i < 2; i++) {
+        int x = end[i]->x, y = end[i]->y;
+        const lv_area_t dot = { o.x1 + x - 4, o.y1 + y - 4, o.x1 + x + 4, o.y1 + y + 4 };
+        lv_draw_rect(dc, &d, &dot);
+        lv_point_t t;
+        lv_txt_get_size(&t, code[i], &font_pl_14, 0, 0, LV_COORD_MAX, 0);
+        /* beside the dot, on the side away from the other end */
+        int nx = x >= end[!i]->x ? x + 8 : x - 8 - t.x;
+        nx = LV_CLAMP(22, nx, 218 - t.x);
+        lv_area_t at = { nx, y - t.y / 2, nx + t.x - 1, y - t.y / 2 + t.y - 1 };
+        draw_name(dc, &o, &at, code[i], &font_pl_14);
+    }
+    draw_plane(dc, &o, &s_t.f, s_t.x, s_t.y, true);
+}
+
+static void render_route(const char *seen)
+{
+    char b[48];
+    (s_rmap.data != NULL && s_t.valid && strcmp(s_rmap_who, s_t.r.callsign) == 0 ?
+     lv_obj_clear_flag : lv_obj_add_flag)(s_t_osm, LV_OBJ_FLAG_HIDDEN);
+    const flight_t *f = sel();
+    const char *cs = f != NULL ? f->callsign : g_cfg.follow;
+    snprintf(b, sizeof(b), "%s%s", g_cfg.follow[0] && strcmp(cs, g_cfg.follow) == 0 ? LV_SYMBOL_EYE_OPEN " " : "",
+             cs[0] ? cs : "No aircraft");
+    set(s_t_cs, b);
+    if (!s_t.valid) {
+        set(s_t_left, cs[0] ? "no route" : "");
+        set(s_t_sub, "");
+        return;
+    }
+    snprintf(b, sizeof(b), "%s%.0f km left", s_t.guess ? "~" : "", s_t.left_km);
+    set(s_t_left, b);
+    int min = s_t.f.gs_kts > 100 ? (int)(s_t.left_km / (s_t.f.gs_kts * 1.852f) * 60) : 0;
+    if (s_t.guess) {
+        set(s_t_sub, seen);
+    } else if (s_t.f.ground) {
+        set(s_t_sub, "on ground");
+    } else if (min > 0) {
+        snprintf(b, sizeof(b), min >= 60 ? "%d h %02d min" : "%d min", min >= 60 ? min / 60 : min, min % 60);
+        set(s_t_sub, b);
+    } else {
+        set(s_t_sub, "");
     }
 }
 
@@ -314,20 +460,22 @@ static void render(void)
     set(s_r_top, b);
     lv_obj_set_style_text_color(s_r_top, s_problem ? C_SEL : C_TEXT, 0);
 
+    char seen[24] = "not in sight";
+    if (s_fol_seen > 1700000000) {
+        time_t l = s_fol_seen + s_off;
+        struct tm tm;
+        gmtime_r(&l, &tm);
+        strftime(seen, sizeof(seen), "last seen %H:%M", &tm);
+    }
+    render_route(seen);
+
     if (f == NULL) {
         if (g_cfg.follow[0]) {
             snprintf(b, sizeof(b), LV_SYMBOL_EYE_OPEN " %s", g_cfg.follow);
             set(s_r_cs, b);
             set(s_r_info, "not in sight");
             set(s_d_cs, b);
-            strlcpy(b, "not in sight", sizeof(b));
-            if (s_fol_seen > 1700000000) {
-                time_t l = s_fol_seen + s_off;
-                struct tm tm;
-                gmtime_r(&l, &tm);
-                strftime(b, sizeof(b), "last seen %H:%M", &tm);
-            }
-            set(s_d_type, b);
+            set(s_d_type, seen);
         } else {
             set(s_r_cs, "");
             set(s_r_info, "no aircraft");
@@ -396,6 +544,7 @@ static void show_view(int v)
 {
     s_view = (v + VIEW_COUNT) % VIEW_COUNT;
     lay_out();
+    lay_out_route();
     for (int i = 0; i < VIEW_COUNT; i++) {
         (i == s_view ? lv_obj_clear_flag : lv_obj_add_flag)(s_views[i], LV_OBJ_FLAG_HIDDEN);
     }
@@ -411,6 +560,7 @@ static void select_idx(int i)
 {
     strlcpy(s_sel, s_f[i].hex, sizeof(s_sel));
     s_hold_until = esp_timer_get_time() + HOLD_US;
+    redraw_route();
     render();
     redraw_radar();
 }
@@ -471,13 +621,24 @@ static void hold_cb(lv_event_t *e)
         }
         strlcpy(g_cfg.follow, f->callsign, sizeof(g_cfg.follow));
         s_fol_seen = time(NULL);
+        s_fol = *f;
+        if (s_route.valid && strcmp(s_route.callsign, f->callsign) == 0) {
+            s_fol_route = s_route;
+        }
         strlcpy(s_sel, f->hex, sizeof(s_sel));
     }
     s_hold_until = 0;
     config_save();
     lv_indev_wait_release(lv_indev_get_act());
+    redraw_route();
     render();
     redraw_radar();
+}
+
+static void redraw_route(void)
+{
+    lay_out_route();
+    lv_obj_invalidate(s_views[VIEW_ROUTE]);
 }
 
 static void click_cb(lv_event_t *e)
@@ -504,6 +665,9 @@ static void tick_cb(lv_timer_t *t)
 {
     if (s_view == VIEW_RADAR && s_n > 0) {
         redraw_radar();
+    }
+    if (s_view == VIEW_ROUTE) {
+        redraw_route();
     }
     render();
 }
@@ -585,6 +749,18 @@ void ui_init(void)
     lv_obj_align(s_d_gs, LV_ALIGN_TOP_MID, 50, 148);
     s_d_dist = lbl(p, &font_pl_20, C_SEL, 176, 150);
 
+    p = s_views[VIEW_ROUTE];
+    lv_obj_add_event_cb(p, route_draw, LV_EVENT_DRAW_MAIN_END, NULL);
+    s_t_cs = lbl(p, &font_pl_16, C_TEXT, 14, 120);
+    s_t_osm = lbl(p, &font_pl_10, C_DIM, 36, 100);
+    set(s_t_osm, "\u00A9 OpenStreetMap");
+    s_t_left = lbl(p, &font_pl_16, C_TEXT, 182, 126);
+    s_t_sub = lbl(p, &font_pl_14, C_DIM, 204, 112);
+    pill(s_t_cs);
+    pill(s_t_osm);
+    pill(s_t_left);
+    pill(s_t_sub);
+
     p = s_views[VIEW_CLOCK];
     s_c_date = lbl(p, &font_pl_16, C_DIM, 48, 160);
     s_c_time = lbl(p, &lv_font_montserrat_44, C_TEXT, 76, 200);
@@ -648,11 +824,13 @@ void ui_set_flights(const flight_t *f, int n, int64_t now_us)
         if (followed(&s_f[i])) {
             want = &s_f[i];
             s_fol_seen = time(NULL);
+            s_fol = s_f[i];
         }
     }
     if (sel() == NULL || now_us > s_hold_until) {
         strlcpy(s_sel, want ? want->hex : "", sizeof(s_sel));
     }
+    redraw_route();
     render();
     redraw_radar();
 }
@@ -663,6 +841,7 @@ void ui_set_map(const void *px)
     if (px != NULL) {
         pill(s_r_range);
     }
+    redraw_route();
     render();
     redraw_radar();
 }
@@ -670,6 +849,25 @@ void ui_set_map(const void *px)
 void ui_set_route(const route_t *r)
 {
     s_route = *r;
+    if (r->valid && strcmp(r->callsign, g_cfg.follow) == 0) {
+        s_fol_route = *r;
+    }
+    redraw_route();
+    render();
+}
+
+bool ui_followed_route(route_t *out)
+{
+    *out = s_fol_route;
+    return g_cfg.follow[0] && strcmp(s_fol_route.callsign, g_cfg.follow) == 0;
+}
+
+void ui_set_route_map(const void *px, const char *callsign)
+{
+    s_rmap = s_map;
+    s_rmap.data = px;
+    strlcpy(s_rmap_who, callsign, sizeof(s_rmap_who));
+    redraw_route();
     render();
 }
 

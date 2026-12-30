@@ -74,8 +74,15 @@ bool flights_route(const flight_t *f, route_t *r);
 const void *map_ready(float lat, float lon);              /* the stored picture, or NULL */
 bool map_build(float lat, float lon);                     /* blocking; map_ready's is gone meanwhile */
 
+/* the same for a route, which is seen whole; it has a picture of its own */
+typedef struct { double cx, cy, world; } route_view_t;    /* centre, 0..1; pixels round the world */
+void route_view(const route_t *r, route_view_t *v);
+void route_xy(const route_view_t *v, double lat, double lon, int *x, int *y);
+const void *route_map_ready(const route_t *r);
+bool route_map_build(const route_t *r);
+
 /* ui.c; call with the board lock held */
-enum { VIEW_RADAR, VIEW_DETAIL, VIEW_CLOCK, VIEW_COUNT };
+enum { VIEW_RADAR, VIEW_DETAIL, VIEW_ROUTE, VIEW_CLOCK, VIEW_COUNT };
 void ui_init(void);
 void ui_message(const char *title, const char *text);    /* NULL: back to views */
 void ui_portal(const char *ssid, const char *pass);
@@ -83,6 +90,8 @@ void ui_set_home(float lat, float lon, int utc_offset_s);
 void ui_set_flights(const flight_t *f, int n, int64_t now_us);
 void ui_set_map(const void *px);                          /* NULL: none */
 void ui_set_route(const route_t *r);
+bool ui_followed_route(route_t *out);                     /* false: none known */
+void ui_set_route_map(const void *px, const char *callsign);
 void ui_set_status(const char *problem);                  /* NULL: all well */
 void ui_next_view(int dir);
 bool ui_selected(flight_t *out);

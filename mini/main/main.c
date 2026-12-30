@@ -73,7 +73,10 @@ static void data_task(void *arg)
     int64_t next = 0, route_retry = 0, last_ok = INT64_MIN / 2;
     int64_t map_next = 0;
     int map_wait_s = 600;
-    char fol_who[sizeof(g_cfg.follow)] = "";
+    char fol_who[sizeof(g_cfg.follow)] = "", rmap_who[sizeof(g_cfg.follow)] = "";
+    const void *rmap = NULL;
+    int64_t rmap_next = 0;
+    int rmap_wait_s = 600;
     const void *map = g_cfg.map ? map_ready(lat, lon) : NULL;
     board_lock(-1);
     ui_set_map(map);
@@ -143,6 +146,30 @@ static void data_task(void *arg)
             }
             map_next = esp_timer_get_time() + map_wait_s * 1000000LL;
             map_wait_s = map_wait_s < 20000 ? map_wait_s * 2 : map_wait_s;
+        }
+        /* the route map: for the followed flight only, others change too often */
+        route_t fr;
+        board_lock(-1);
+        bool known = ui_followed_route(&fr);
+        board_unlock();
+        if (g_cfg.map && known && strcmp(rmap_who, fr.callsign) != 0) {
+            strlcpy(rmap_who, fr.callsign, sizeof(rmap_who));
+            rmap = route_map_ready(&fr);
+            rmap_next = 0;
+            rmap_wait_s = 600;
+            board_lock(-1);
+            ui_set_route_map(rmap, rmap_who);
+            board_unlock();
+        }
+        if (g_cfg.map && known && rmap == NULL && net_connected() && esp_timer_get_time() >= rmap_next) {
+            if (route_map_build(&fr)) {
+                rmap = route_map_ready(&fr);
+                board_lock(-1);
+                ui_set_route_map(rmap, rmap_who);
+                board_unlock();
+            }
+            rmap_next = esp_timer_get_time() + rmap_wait_s * 1000000LL;
+            rmap_wait_s = rmap_wait_s < 20000 ? rmap_wait_s * 2 : rmap_wait_s;
         }
         board_lock(-1);
         bool have = ui_selected(&sel);

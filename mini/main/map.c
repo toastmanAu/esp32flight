@@ -1,5 +1,5 @@
-/* The map behind the radar: OpenStreetMap tiles, scaled to the radar's own
- * projection. A decoded tile alone is bigger than the free memory, so the
+/* The maps behind the radar and the route: OpenStreetMap tiles, scaled to
+ * the display. A decoded tile alone is bigger than the free memory, so the
  * PNGs are unpacked row by row as they arrive, and the finished picture is
  * kept in flash. It is drawn once and then survives restarts. */
 #include "app.h"
@@ -10,6 +10,7 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "geo_math.h"
 #include "lvgl.h"
 #include "miniz.h"
 
@@ -21,8 +22,8 @@ static const char *TAG = "map";
 
 typedef struct {
     uint32_t magic;
-    float lat, lon;
-    int32_t radius_km, style;
+    float a, b;                   /* where: lat, lon, or the middle of a route */
+    int32_t size, style;
 } hdr_t;
 
 typedef struct {
@@ -265,36 +266,35 @@ static int spans(const float *e, int t, int16_t (*s)[2], int *end)
     return first;
 }
 
-static const esp_partition_t *part(void)
+/* 0..1 across the world, web Mercator */
+static double merc_y(double lat)
 {
-    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "map");
+    return (1 - asinh(tan(fmin(85, fmax(-85, lat)) * M_PI / 180)) / M_PI) / 2;
 }
 
-const void *map_ready(float lat, float lon)
+static const void *stored(const char *name, const hdr_t *want, float a_px, float b_px, const void **mem)
 {
-    static const void *mem;
     hdr_t h;
-    const esp_partition_t *p = part();
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, name);
     if (p == NULL || esp_partition_read(p, HDR_AT, &h, sizeof(h)) != ESP_OK || h.magic != MAGIC ||
-        h.style != g_cfg.map || h.radius_km != g_cfg.radius_km) {
+        h.style != want->style || h.size != want->size) {
         return NULL;
     }
-    /* found by internet address, home wanders a little: not worth a new map */
-    float px = R_MAX / (float)g_cfg.radius_km, dn = (h.lat - lat) * 110.57f * px;
-    float de = (h.lon - lon) * 111.32f * cosf(lat * (float)M_PI / 180) * px;
-    if (dn * dn + de * de > 4) {
+    float da = (h.a - want->a) * a_px, db = (h.b - want->b) * b_px;
+    if (da * da + db * db > 4) {
         return NULL;
     }
     esp_partition_mmap_handle_t mh;
-    if (mem == NULL && esp_partition_mmap(p, 0, N * N * 2, ESP_PARTITION_MMAP_DATA, &mem, &mh) != ESP_OK) {
-        mem = NULL;
+    if (*mem == NULL && esp_partition_mmap(p, 0, N * N * 2, ESP_PARTITION_MMAP_DATA, mem, &mh) != ESP_OK) {
+        *mem = NULL;
     }
-    return mem;
+    return *mem;
 }
 
-bool map_build(float lat, float lon)
+/* wx, wy: the edges of the picture's columns and rows, 0..1 across the world */
+static bool build(const char *name, const hdr_t *h, const double *wx, const double *wy)
 {
-    const esp_partition_t *p = part();
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, name);
     dec_t *d = malloc(sizeof(*d));
     float *ex = malloc(2 * (N + 1) * sizeof(float)), *ey = ex + N + 1;
     if (p == NULL || d == NULL || ex == NULL) {
@@ -304,23 +304,14 @@ bool map_build(float lat, float lon)
         return false;
     }
     /* the first zoom about as sharp as the display: its labels stay readable */
-    double k = g_cfg.radius_km / (double)R_MAX, cs = cos(lat * M_PI / 180);
-    int z = 2;
-    while (z < 13 && 40075.0 * cs / 256 / (1 << z) > k * 1.15) {
+    int z = 0;
+    while (z < 13 && 256.0 * (1 << z) * (wx[N] - wx[0]) * 1.15 < N) {
         z++;
     }
-    double world = 256.0 * (1 << z), ox = 0, oy = 0;
-    for (int i = 0; i <= N; i++) {
-        double off = (i - N / 2 - 0.5) * k;
-        double la = fmin(85, fmax(-85, lat - off / 110.57)) * M_PI / 180;
-        double x = (lon + off / (111.32 * cs) + 180) / 360 * world;
-        double y = (1 - asinh(tan(la)) / M_PI) / 2 * world;
-        if (i == 0) {             /* small numbers, for float */
-            ox = floor(x / 256);
-            oy = floor(y / 256);
-        }
-        ex[i] = x - ox * 256;
-        ey[i] = y - oy * 256;
+    double world = 256.0 * (1 << z), ox = floor(wx[0] * (1 << z)), oy = floor(wy[0] * (1 << z));
+    for (int i = 0; i <= N; i++) {        /* small numbers, for float */
+        ex[i] = wx[i] * world - ox * 256;
+        ey[i] = wy[i] * world - oy * 256;
     }
     int nx = (int)(ex[N] / 256) + 1, ny = (int)(ey[N] / 256) + 1, tiles = 0;
     bool ok = esp_partition_erase_range(p, 0, p->size) == ESP_OK;
@@ -329,7 +320,7 @@ bool map_build(float lat, float lon)
         memset(d, 0, sizeof(*d));
         tinfl_init(&d->inf);
         d->part = p;
-        d->style = g_cfg.map;
+        d->style = h->style;
         d->c0 = spans(ex, t % nx, d->sx, &d->c1);
         d->r = spans(ey, t / nx, d->sy, &d->r1);
         int want = d->r1 - d->r, tx = (int)ox + t % nx, ty = (int)oy + t / nx, n = 1 << z;
@@ -346,8 +337,103 @@ bool map_build(float lat, float lon)
     http_close(&conn);
     free(d);
     free(ex);
-    const hdr_t h = { MAGIC, lat, lon, g_cfg.radius_km, g_cfg.map };
-    ok = ok && esp_partition_write(p, HDR_AT, &h, sizeof(h)) == ESP_OK;
-    ESP_LOGI(TAG, "%s, %d tiles", ok ? "map drawn" : "map failed", tiles);
+    ok = ok && esp_partition_write(p, HDR_AT, h, sizeof(*h)) == ESP_OK;
+    ESP_LOGI(TAG, "%s %s, %d tiles", name, ok ? "drawn" : "failed", tiles);
+    return ok;
+}
+
+/* ---------- around home ---------- */
+
+static hdr_t home_hdr(float lat, float lon)
+{
+    return (hdr_t){ MAGIC, lat, lon, g_cfg.radius_km, g_cfg.map };
+}
+
+const void *map_ready(float lat, float lon)
+{
+    static const void *mem;
+    const hdr_t h = home_hdr(lat, lon);
+    /* found by internet address, home wanders a little: not worth a new map */
+    float px = R_MAX / (float)g_cfg.radius_km;
+    return stored("map", &h, 110.57f * px, 111.32f * cosf(lat * (float)M_PI / 180) * px, &mem);
+}
+
+bool map_build(float lat, float lon)
+{
+    double *wx = malloc(2 * (N + 1) * sizeof(double)), *wy = wx + N + 1;
+    if (wx == NULL) {
+        return false;
+    }
+    double k = g_cfg.radius_km / (double)R_MAX, cs = cos(lat * M_PI / 180);
+    for (int i = 0; i <= N; i++) {
+        double off = (i - N / 2 - 0.5) * k;
+        wx[i] = (lon + off / (111.32 * cs) + 180) / 360;
+        wy[i] = merc_y(lat - off / 110.57);
+    }
+    const hdr_t h = home_hdr(lat, lon);
+    bool ok = build("map", &h, wx, wy);
+    free(wx);
+    return ok;
+}
+
+/* ---------- a whole route ---------- */
+
+void route_view(const route_t *r, route_view_t *v)
+{
+    double x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+    for (int i = 0; i <= 16; i++) {
+        double la, lo;
+        geo_gc_point(r->from_lat, r->from_lon, r->to_lat, r->to_lon, i / 16.0, &la, &lo);
+        double x = (geo_lon_unwrap(r->from_lon, lo) + 180) / 360, y = merc_y(la);
+        x0 = fmin(x0, x);
+        x1 = fmax(x1, x);
+        y0 = fmin(y0, y);
+        y1 = fmax(y1, y);
+    }
+    /* into the space between the captions; never closer than about zoom 9 */
+    v->world = fmin(131072, fmin(136 / fmax(x1 - x0, 1e-6), 116 / fmax(y1 - y0, 1e-6)));
+    v->world = fmax(v->world, N + 2);
+    v->cx = (x0 + x1) / 2;
+    v->cy = (y0 + y1) / 2 + 6 / v->world;
+    double half = (N / 2 + 1) / v->world;
+    v->cy = fmin(1 - half, fmax(half, v->cy));
+}
+
+void route_xy(const route_view_t *v, double lat, double lon, int *x, int *y)
+{
+    double dx = (lon + 180) / 360 - v->cx;
+    *x = N / 2 + (int)lround((dx - round(dx)) * v->world);
+    *y = N / 2 + (int)lround((merc_y(lat) - v->cy) * v->world);
+}
+
+static hdr_t route_hdr(const route_view_t *v)
+{
+    return (hdr_t){ MAGIC, v->cx, v->cy, (int)v->world, g_cfg.map };
+}
+
+const void *route_map_ready(const route_t *r)
+{
+    static const void *mem;
+    route_view_t v;
+    route_view(r, &v);
+    const hdr_t h = route_hdr(&v);
+    return stored("route", &h, v.world, v.world, &mem);
+}
+
+bool route_map_build(const route_t *r)
+{
+    double *wx = malloc(2 * (N + 1) * sizeof(double)), *wy = wx + N + 1;
+    if (wx == NULL) {
+        return false;
+    }
+    route_view_t v;
+    route_view(r, &v);
+    for (int i = 0; i <= N; i++) {
+        wx[i] = v.cx + (i - N / 2 - 0.5) / v.world;
+        wy[i] = v.cy + (i - N / 2 - 0.5) / v.world;
+    }
+    const hdr_t h = route_hdr(&v);
+    bool ok = build("route", &h, wx, wy);
+    free(wx);
     return ok;
 }

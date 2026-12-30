@@ -4,7 +4,7 @@ A small flight radar for the round Sunton ESP32-2424S012: live aircraft around
 you on a real map, on a 240x240 display. It is a separate, much smaller firmware
 that borrows the fonts and geometry code of [esp32flight](../README.md).
 
-![Radar on the dark and light map, flight details, clock](docs/views.png)
+![Radar on the dark and light map, flight details, route map, clock](docs/views.png)
 
 *Simulator pictures with made-up traffic.*
 
@@ -51,7 +51,7 @@ the settings; it never shows the Wi-Fi password.
 
 | | |
 |---|---|
-| Swipe left or right, or press BOOT | next view: radar, flight details, clock |
+| Swipe left or right, or press BOOT | next view: radar, flight details, route, clock |
 | Tap an aircraft on the radar | select it for 30 seconds; otherwise the nearest is |
 | Tap the flight details | next aircraft |
 | Hold an aircraft, or its details, for a second | follow it (marked with an eye); again to stop |
@@ -69,6 +69,11 @@ A followed flight stays selected wherever it goes, on the ground too, as long as
 receivers somewhere hear it. Out of range it sits at the rim of the radar, in its
 direction. Over oceans it can be "not in sight" for hours; it comes back by itself.
 
+The route view shows the whole trip, the distance left and the time that takes at
+the present speed. While a followed flight is not in sight, it is moved along the
+route at its last speed, and the distance is marked with a "~". Only a followed
+flight gets a map there: the nearest one changes too often to fetch one each time.
+
 "offline" means there is no Wi-Fi; "no data" means the Wi-Fi works but the
 aircraft services do not answer. Both clear by themselves.
 
@@ -76,8 +81,8 @@ aircraft services do not answer. Both clear by themselves.
 
 - Aircraft are parsed one at a time as the answer arrives, and the nearest 24 are kept.
 - Map tiles are unpacked row by row while they download, scaled to the radar and
-  stored in a flash partition. A new map is only fetched when the location, range
-  or map style changes.
+  stored in flash, one map for the radar and one for the route. A new one is only
+  fetched when the location, range, map style or followed route changes.
 
 ## Data
 
