@@ -1,6 +1,7 @@
 /* Settings, Wi-Fi, and the phone setup page */
 #include "app.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,6 +157,10 @@ static esp_err_t page_get(httpd_req_t *r)
         g_cfg.ssid[0] ? "unchanged" : "", g_cfg.radius_km, g_cfg.metric ? " selected" : "",
         g_cfg.map == MAP_LIGHT ? " selected" : "", g_cfg.map == MAP_OFF ? " selected" : "");
     httpd_resp_sendstr_chunk(r, b);
+    snprintf(b, sizeof(b),
+        "<label>Follow a flight <small>(callsign, such as QFA1; empty: the nearest)</small>"
+        "<input name=follow maxlength=9 autocapitalize=characters value='%s'></label>", g_cfg.follow);
+    httpd_resp_sendstr_chunk(r, b);
     char la[16] = "", lo[16] = "";
     if (g_cfg.fixed_loc) {
         snprintf(la, sizeof(la), "%.4f", g_cfg.lat);
@@ -238,6 +243,15 @@ static esp_err_t save_post(httpd_req_t *r)
     c.metric = v[0] == '1';
     if (field(body, "map", v, sizeof(v))) {
         c.map = v[0] == '2' ? MAP_LIGHT : v[0] == '0' ? MAP_OFF : MAP_DARK;
+    }
+    if (field(body, "follow", v, sizeof(v))) {
+        size_t k = 0;            /* letters and digits only: it goes into a URL */
+        for (const char *q = v; *q && k + 1 < sizeof(c.follow); q++) {
+            if (isalnum((unsigned char)*q)) {
+                c.follow[k++] = toupper((unsigned char)*q);
+            }
+        }
+        c.follow[k] = '\0';
     }
     field(body, "lat", v, sizeof(v));
     field(body, "lon", w, sizeof(w));

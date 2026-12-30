@@ -44,6 +44,7 @@ the settings; it never shows the Wi-Fi password.
 | Radar range | 10 to 250 km. At 40 to 60 km there is less crowding |
 | Units | feet and knots, or metres and km/h |
 | Map | dark, light or off |
+| Follow a flight | its callsign, such as QFA1; empty for the nearest |
 | Latitude, longitude | leave empty to be found by internet address, which can be many km out |
 
 ## Use
@@ -53,6 +54,7 @@ the settings; it never shows the Wi-Fi password.
 | Swipe left or right, or press BOOT | next view: radar, flight details, clock |
 | Tap an aircraft on the radar | select it for 30 seconds; otherwise the nearest is |
 | Tap the flight details | next aircraft |
+| Hold an aircraft, or its details, for a second | follow it (marked with an eye); again to stop |
 | Hold BOOT for 5 seconds | forget the Wi-Fi and set up again |
 
 The top of the radar shows the number of aircraft in range (24+ when there are
@@ -62,6 +64,10 @@ nearest first; the selected one is named at the bottom.
 On the radar, the colour is the altitude, from green when low to violet at cruise.
 Military aircraft are yellow (brown on the light map) and the selected one is
 orange. The ring around the flight details is the progress along the route.
+
+A followed flight stays selected wherever it goes, on the ground too, as long as
+receivers somewhere hear it. Out of range it sits at the rim of the radar, in its
+direction. Over oceans it can be "not in sight" for hours; it comes back by itself.
 
 "offline" means there is no Wi-Fi; "no data" means the Wi-Fi works but the
 aircraft services do not answer. Both clear by themselves.

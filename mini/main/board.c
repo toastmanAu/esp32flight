@@ -188,6 +188,7 @@ void board_init(void)
         lv_indev_drv_init(&id);
         id.type = LV_INDEV_TYPE_POINTER;
         id.read_cb = touch_cb;
+        id.long_press_time = 700;
         lv_indev_drv_register(&id);
     }
     const esp_timer_create_args_t ta = { .callback = tick_cb, .name = "lv" };

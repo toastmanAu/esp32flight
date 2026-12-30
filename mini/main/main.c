@@ -62,7 +62,8 @@ static void data_task(void *arg)
         message("Location", "Not found, retrying");
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
-    static flight_t list[MAX_FLIGHTS];
+    static flight_t list[MAX_FLIGHTS + 1], fol;     /* fol: the followed one, out of range */
+    int64_t fol_ok = INT64_MIN / 2, fol_next = 0;
     static route_t route;
     board_lock(-1);
     ui_set_home(lat, lon, off);
@@ -72,6 +73,7 @@ static void data_task(void *arg)
     int64_t next = 0, route_retry = 0, last_ok = INT64_MIN / 2;
     int64_t map_next = 0;
     int map_wait_s = 600;
+    char fol_who[sizeof(g_cfg.follow)] = "";
     const void *map = g_cfg.map ? map_ready(lat, lon) : NULL;
     board_lock(-1);
     ui_set_map(map);
@@ -81,10 +83,46 @@ static void data_task(void *arg)
         flight_t sel;
         if (now >= next) {
             int n = flights_fetch(lat, lon, g_cfg.radius_km, list, MAX_FLIGHTS);
+            int total = n;
+            char who[sizeof(g_cfg.follow)];
+            board_lock(-1);
+            strlcpy(who, g_cfg.follow, sizeof(who));
+            board_unlock();
+            for (int i = 0; i < n; i++) {
+                if (strcmp(list[i].callsign, who) == 0) {
+                    who[0] = '\0';           /* right here */
+                }
+            }
+            if (n >= 0 && who[0]) {
+                if (strcmp(fol.callsign, who) != 0) {
+                    fol_ok = INT64_MIN / 2;
+                    if (strcmp(fol_who, who) != 0) {
+                        fol_next = 0;
+                        strlcpy(fol_who, who, sizeof(fol_who));
+                    }
+                }
+                if (esp_timer_get_time() >= fol_next) {
+                    vTaskDelay(pdMS_TO_TICKS(1100));   /* one request a second */
+                    flight_t f;
+                    int got = flights_find(who, lat, lon, &f);
+                    if (got > 0) {
+                        fol = f;
+                        fol.extra = true;
+                        strlcpy(fol.callsign, who, sizeof(fol.callsign));
+                        fol_ok = esp_timer_get_time();
+                    } else if (got == 0) {
+                        fol_next = esp_timer_get_time() + 60 * 1000000LL;
+                    }
+                }
+                /* a missed answer or two does not matter */
+                if (esp_timer_get_time() - fol_ok < 60 * 1000000LL) {
+                    list[total++] = fol;
+                }
+            }
             board_lock(-1);
             if (n >= 0) {
                 last_ok = esp_timer_get_time();
-                ui_set_flights(list, n, last_ok);
+                ui_set_flights(list, total, last_ok);
             }
             /* the stand-in source answers only every 3 minutes */
             ui_set_status(!net_connected() ? "offline" :

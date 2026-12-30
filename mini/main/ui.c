@@ -1,6 +1,7 @@
 /* Three round views: radar, selected flight, clock */
 #include "app.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -23,10 +24,12 @@ LV_FONT_DECLARE(font_pl_20);
 #define C_MIL    lv_color_hex(0xffd166)
 #define HOLD_US  30000000LL   /* a tapped flight stays selected this long */
 
-static flight_t s_f[MAX_FLIGHTS];
+static flight_t s_f[MAX_FLIGHTS + 1];    /* and the followed one, if out of range */
 static int s_n, s_view;
 static char s_sel[8];                    /* hex */
 static int64_t s_hold_until;
+static time_t s_fol_seen;
+static lv_point_t s_press;
 static float s_lat, s_lon;
 static int s_off;
 static const char *s_problem = "offline";
@@ -49,6 +52,11 @@ static const flight_t *sel(void)
     return NULL;
 }
 
+static bool followed(const flight_t *f)
+{
+    return g_cfg.follow[0] && strcmp(f->callsign, g_cfg.follow) == 0;
+}
+
 static const char *compass(float d)
 {
     static const char *const n[] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
@@ -58,7 +66,9 @@ static const char *compass(float d)
 static void fmt_alt(const flight_t *f, char *o, size_t n)
 {
     const char *a = f->vrate_fpm > 250 ? " " LV_SYMBOL_UP : f->vrate_fpm < -250 ? " " LV_SYMBOL_DOWN : "";
-    if (g_cfg.metric) {
+    if (f->ground) {
+        strlcpy(o, "on ground", n);
+    } else if (g_cfg.metric) {
         snprintf(o, n, "%d m%s", (int)(f->alt_ft * 0.3048f), a);
     } else {
         snprintf(o, n, "%d ft%s", f->alt_ft, a);
@@ -128,7 +138,7 @@ static void draw_plane(lv_draw_ctx_t *dc, const lv_area_t *o, const flight_t *f,
 
 /* Where everything goes on the radar. Worked out once per picture: it is
  * drawn in bands, and an aircraft must not move between two of them. */
-static struct { int16_t x, y; bool named; lv_area_t name; } s_at[MAX_FLIGHTS];
+static struct { int16_t x, y; bool named; lv_area_t name; } s_at[MAX_FLIGHTS + 1];
 
 static bool overlap(const lv_area_t *a, const lv_area_t *b)
 {
@@ -160,6 +170,12 @@ static void lay_out(void)
     for (int i = 0; i < s_n; i++) {
         int x, y;
         screen_pos(&s_f[i], &x, &y);
+        if (followed(&s_f[i]) && (x - 120) * (x - 120) + (y - 120) * (y - 120) > 108 * 108) {
+            /* out of range: at the rim, in its direction */
+            float a = geo_bearing_deg(s_lat, s_lon, s_f[i].lat, s_f[i].lon) * (float)M_PI / 180.0f;
+            x = 120 + (int)lroundf(108 * sinf(a));
+            y = 120 - (int)lroundf(108 * cosf(a));
+        }
         s_at[i].x = LV_CLAMP(-99, x, 339);
         s_at[i].y = LV_CLAMP(-99, y, 339);
         s_at[i].named = false;
@@ -275,7 +291,7 @@ static void render(void)
     char b[80], a[24], clock[10] = "";
     snprintf(b, sizeof(b), s_map.data ? "%d km  \u00A9 OpenStreetMap" : "%d km", g_cfg.radius_km);
     set(s_r_range, b);
-    (f != NULL ? lv_obj_clear_flag : lv_obj_add_flag)(s_r_cs, LV_OBJ_FLAG_HIDDEN);
+    (f != NULL || g_cfg.follow[0] ? lv_obj_clear_flag : lv_obj_add_flag)(s_r_cs, LV_OBJ_FLAG_HIDDEN);
 
     time_t t = time(NULL);
     if (t > 1700000000) {
@@ -289,19 +305,36 @@ static void render(void)
         set(s_c_date, b);
     }
 
+    int near = s_n - (s_n > 0 && s_f[s_n - 1].extra);
     if (s_problem != NULL) {
         snprintf(b, sizeof(b), LV_SYMBOL_WARNING " %s%s", s_problem, clock);
     } else {
-        snprintf(b, sizeof(b), "%d%s plane%s%s", s_n, s_n == MAX_FLIGHTS ? "+" : "", s_n == 1 ? "" : "s", clock);
+        snprintf(b, sizeof(b), "%d%s plane%s%s", near, near == MAX_FLIGHTS ? "+" : "", near == 1 ? "" : "s", clock);
     }
     set(s_r_top, b);
     lv_obj_set_style_text_color(s_r_top, s_problem ? C_SEL : C_TEXT, 0);
 
     if (f == NULL) {
-        set(s_r_cs, "");
-        set(s_r_info, "no aircraft");
-        set(s_d_cs, "Clear skies");
-        lv_label_set_text_fmt(s_d_type, "nothing within %d km", g_cfg.radius_km);
+        if (g_cfg.follow[0]) {
+            snprintf(b, sizeof(b), LV_SYMBOL_EYE_OPEN " %s", g_cfg.follow);
+            set(s_r_cs, b);
+            set(s_r_info, "not in sight");
+            set(s_d_cs, b);
+            strlcpy(b, "not in sight", sizeof(b));
+            if (s_fol_seen > 1700000000) {
+                time_t l = s_fol_seen + s_off;
+                struct tm tm;
+                gmtime_r(&l, &tm);
+                strftime(b, sizeof(b), "last seen %H:%M", &tm);
+            }
+            set(s_d_type, b);
+        } else {
+            set(s_r_cs, "");
+            set(s_r_info, "no aircraft");
+            set(s_d_cs, "Clear skies");
+            snprintf(b, sizeof(b), "nothing within %d km", g_cfg.radius_km);
+            set(s_d_type, b);
+        }
         set(s_d_route, "");
         set(s_d_city, "");
         set(s_d_alt, "");
@@ -317,11 +350,17 @@ static void render(void)
     if (dir < 0) {
         dir += 360;
     }
+    if (km > 300) {               /* the flat sums are only good nearby */
+        km = geo_haversine_km(s_lat, s_lon, f->lat, f->lon);
+        dir = geo_bearing_deg(s_lat, s_lon, f->lat, f->lon);
+    }
+    char name[20];
+    snprintf(name, sizeof(name), "%s%s", followed(f) ? LV_SYMBOL_EYE_OPEN " " : "", f->callsign);
     const route_t *r = s_route.valid && strcmp(s_route.callsign, f->callsign) == 0 ? &s_route : NULL;
     const char *al = strcmp(s_route.callsign, f->callsign) == 0 ? s_route.airline : "";
 
     fmt_alt(f, a, sizeof(a));
-    set(s_r_cs, f->callsign);
+    set(s_r_cs, name);
     if (r != NULL) {
         snprintf(b, sizeof(b), "%s-%s", r->from, r->to);
     } else {
@@ -329,13 +368,13 @@ static void render(void)
     }
     set(s_r_info, b);
 
-    set(s_d_cs, f->callsign);
+    set(s_d_cs, name);
     snprintf(b, sizeof(b), "%s%s%s", al, al[0] && f->type[0] ? "  " : "", f->type);
     set(s_d_type, b);
     set(s_d_alt, a);
     snprintf(b, sizeof(b), "%d %s", (int)(f->gs_kts * (g_cfg.metric ? 1.852f : 1)), g_cfg.metric ? "km/h" : "kt");
     set(s_d_gs, b);
-    snprintf(b, sizeof(b), "%.1f km %s", km, compass(dir));
+    snprintf(b, sizeof(b), km < 100 ? "%.1f km %s" : "%.0f km %s", km, compass(dir));
     set(s_d_dist, b);
     if (r != NULL) {
         snprintf(b, sizeof(b), "%s " LV_SYMBOL_RIGHT " %s", r->from, r->to);
@@ -385,6 +424,62 @@ static void gesture_cb(lv_event_t *e)
     }
 }
 
+static int plane_under(const lv_point_t *p)
+{
+    int best = -1, bd = 30 * 30;
+    for (int i = 0; i < s_n; i++) {
+        int dx = s_at[i].x - p->x, dy = s_at[i].y - p->y;
+        if (dx * dx + dy * dy < bd) {
+            bd = dx * dx + dy * dy;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void press_cb(lv_event_t *e)
+{
+    lv_indev_get_point(lv_indev_get_act(), &s_press);
+}
+
+/* hold an aircraft, or its details: follow it, or stop */
+static void hold_cb(lv_event_t *e)
+{
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+    if (LV_ABS(p.x - s_press.x) > 12 || LV_ABS(p.y - s_press.y) > 12 || s_view == VIEW_CLOCK) {
+        return;                   /* a slow swipe */
+    }
+    const flight_t *f = sel();
+    if (s_view == VIEW_RADAR) {
+        int i = plane_under(&p);
+        if (i < 0) {
+            return;
+        }
+        f = &s_f[i];
+    }
+    if (f == NULL && !g_cfg.follow[0]) {
+        return;
+    }
+    if (f == NULL || followed(f)) {
+        g_cfg.follow[0] = '\0';
+    } else {
+        for (const char *c = f->callsign; *c; c++) {
+            if (!isalnum((unsigned char)*c)) {
+                return;           /* goes into a URL */
+            }
+        }
+        strlcpy(g_cfg.follow, f->callsign, sizeof(g_cfg.follow));
+        s_fol_seen = time(NULL);
+        strlcpy(s_sel, f->hex, sizeof(s_sel));
+    }
+    s_hold_until = 0;
+    config_save();
+    lv_indev_wait_release(lv_indev_get_act());
+    render();
+    redraw_radar();
+}
+
 static void click_cb(lv_event_t *e)
 {
     if (s_n == 0) {
@@ -393,15 +488,7 @@ static void click_cb(lv_event_t *e)
     if (s_view == VIEW_RADAR) {
         lv_point_t p;
         lv_indev_get_point(lv_indev_get_act(), &p);
-        int best = -1, bd = 30 * 30;
-        for (int i = 0; i < s_n; i++) {
-            int x = s_at[i].x, y = s_at[i].y;
-            int d = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y);
-            if (d < bd) {
-                bd = d;
-                best = i;
-            }
-        }
+        int best = plane_under(&p);
         if (best >= 0) {
             select_idx(best);
         }
@@ -462,6 +549,8 @@ void ui_init(void)
         lv_obj_add_flag(s_views[i], LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(s_views[i], gesture_cb, LV_EVENT_GESTURE, NULL);
         lv_obj_add_event_cb(s_views[i], click_cb, LV_EVENT_SHORT_CLICKED, NULL);
+        lv_obj_add_event_cb(s_views[i], press_cb, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(s_views[i], hold_cb, LV_EVENT_LONG_PRESSED, NULL);
     }
     lv_obj_t *p = s_views[VIEW_RADAR];
     lv_obj_add_event_cb(p, radar_draw, LV_EVENT_DRAW_MAIN_END, NULL);
@@ -553,9 +642,16 @@ void ui_set_flights(const flight_t *f, int n, int64_t now_us)
 {
     memcpy(s_f, f, sizeof(*f) * n);
     s_n = n;
-    /* follow the nearest one, unless someone picked another */
-    if (n > 0 && (sel() == NULL || now_us > s_hold_until)) {
-        strlcpy(s_sel, s_f[0].hex, sizeof(s_sel));
+    /* the followed or else the nearest one, unless someone just picked another */
+    const flight_t *want = g_cfg.follow[0] ? NULL : n > 0 ? &s_f[0] : NULL;
+    for (int i = 0; i < n; i++) {
+        if (followed(&s_f[i])) {
+            want = &s_f[i];
+            s_fol_seen = time(NULL);
+        }
+    }
+    if (sel() == NULL || now_us > s_hold_until) {
+        strlcpy(s_sel, want ? want->hex : "", sizeof(s_sel));
     }
     render();
     redraw_radar();

@@ -16,6 +16,7 @@ typedef struct {
     float gs_kts, track_deg;
     float dist_km, dir_deg;
     bool  military, heli;
+    bool  ground, extra;         /* only the followed one; extra: not in range */
     int64_t fix_us;              /* when the position was valid */
 } flight_t;
 
@@ -34,6 +35,7 @@ typedef struct {
     bool  fixed_loc;
     float lat, lon;
     int   map;                   /* MAP_*; since 0.2 */
+    char  follow[10];            /* callsign, or empty */
 } config_t;
 
 enum { MAP_OFF, MAP_DARK, MAP_LIGHT };
@@ -63,6 +65,8 @@ int  http_stream(const char *url, chunk_fn fn, void *ctx, void **keep);
 void http_close(void **keep);
 bool flights_locate(float *lat, float *lon, int *utc_offset_s);
 int  flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max);
+/* one flight, wherever it is: 1 found, 0 not in sight, -1 no answer */
+int  flights_find(const char *callsign, float lat, float lon, flight_t *out);
 /* false on a transport problem (try again), true with r->valid otherwise */
 bool flights_route(const flight_t *f, route_t *r);
 

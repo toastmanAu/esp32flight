@@ -134,6 +134,7 @@ typedef struct {
     int max, n, seen;
     float lat, lon;
     int depth, len;
+    bool ground;                 /* wanted too */
     bool in_str, esc, too_long;
     char obj[1800];
 } parser_t;
@@ -145,11 +146,13 @@ static void add_aircraft(parser_t *p)
         return;
     }
     const cJSON *alt = cJSON_GetObjectItem(j, "alt_baro");
-    if (cJSON_IsNumber(alt) && cJSON_GetObjectItem(j, "lat") && cJSON_GetObjectItem(j, "lon")) {
+    bool ground = p->ground && cJSON_IsString(alt);
+    if ((cJSON_IsNumber(alt) || ground) && cJSON_GetObjectItem(j, "lat") && cJSON_GetObjectItem(j, "lon")) {
         flight_t f = { 0 };
         f.lat = num(j, "lat", 0);
         f.lon = num(j, "lon", 0);
-        f.alt_ft = alt->valuedouble;
+        f.alt_ft = ground ? 0 : alt->valuedouble;
+        f.ground = ground;
         f.dist_km = geo_haversine_km(p->lat, p->lon, f.lat, f.lon);
         p->seen++;
         int at = p->n;
@@ -216,6 +219,8 @@ static void parse_chunk(const char *d, int n, void *ctx)
     }
 }
 
+static void *s_fi;                /* open connection to adsb.fi */
+
 /* adsb.fi takes a request a second. adsb.lol gives 500 a day per address,
  * so it only stands in, and no more than every 3 minutes. A source that
  * refuses us is left alone for a while. */
@@ -226,7 +231,6 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
         { "https://api.adsb.lol/v2/point/%.3f/%.3f/%d", 180 },
     };
     static int64_t due[2];
-    static void *conn;                          /* to src[0] */
     parser_t *p = malloc(sizeof(*p));
     if (p == NULL) {
         return -1;
@@ -244,7 +248,7 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
         p->lon = lon;
         char url[96];
         snprintf(url, sizeof(url), src[t].url, lat, lon, (int)ceilf(radius_km / 1.852f));
-        int st = http_stream(url, parse_chunk, p, t == 0 ? &conn : NULL);
+        int st = http_stream(url, parse_chunk, p, t == 0 ? &s_fi : NULL);
         ESP_LOGI(TAG, "source %d: http %d, %d airborne, %d ms", t, st, p->seen,
                  (int)((esp_timer_get_time() - t0) / 1000));
         int wait_s = src[t].every_s;
@@ -256,6 +260,26 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
         due[t] = t0 + wait_s * 1000000LL;
     }
     free(p);
+    return res;
+}
+
+int flights_find(const char *callsign, float lat, float lon, flight_t *out)
+{
+    parser_t *p = calloc(1, sizeof(*p));
+    if (p == NULL) {
+        return -1;
+    }
+    p->out = out;
+    p->max = 1;
+    p->lat = lat;
+    p->lon = lon;
+    p->ground = true;
+    char url[80];
+    snprintf(url, sizeof(url), "https://opendata.adsb.fi/api/v2/callsign/%s", callsign);
+    int st = http_stream(url, parse_chunk, p, &s_fi);
+    int res = st == 404 ? 0 : st == 200 && p->depth == 0 ? p->n : -1;
+    free(p);
+    ESP_LOGI(TAG, "following %s: http %d, %s", callsign, st, res > 0 ? "found" : "not in sight");
     return res;
 }
 
