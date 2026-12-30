@@ -34,6 +34,7 @@ static float s_lat, s_lon;
 static int s_off;
 static const char *s_problem = "offline";
 static route_t s_route, s_fol_route;     /* of the selected and the followed flight */
+static int s_changes;
 static flight_t s_fol;                    /* the followed one as last seen */
 static lv_img_dsc_t s_map = { .header = { .cf = LV_IMG_CF_TRUE_COLOR, .w = MAP_PX, .h = MAP_PX },
                               .data_size = MAP_PX * MAP_PX * 2 };
@@ -304,9 +305,15 @@ static void lay_out_route(void)
 {
     const flight_t *f = sel();
     memset(&s_t, 0, sizeof(s_t));
-    if (f == NULL && g_cfg.follow[0] && strcmp(s_fol.callsign, g_cfg.follow) == 0) {
-        f = &s_fol;
+    static flight_t lost;
+    if (f == NULL && g_cfg.follow[0]) {
         s_t.guess = true;
+        if (strcmp(s_fol.callsign, g_cfg.follow) == 0) {
+            f = &s_fol;
+        } else {                  /* never seen: only its route */
+            strlcpy(lost.callsign, g_cfg.follow, sizeof(lost.callsign));
+            f = &lost;
+        }
     }
     if (f == NULL) {
         return;
@@ -320,8 +327,13 @@ static void lay_out_route(void)
     s_t.r = *r;
     s_t.f = *f;
     double total = geo_haversine_km(r->from_lat, r->from_lon, r->to_lat, r->to_lon), la = f->lat, lo = f->lon;
+    s_t.plane = f->fix_us != 0;
+    if (!s_t.plane) {
+        la = r->from_lat;
+        lo = r->from_lon;
+    }
     double p = geo_progress(r->from_lat, r->from_lon, r->to_lat, r->to_lon, la, lo);
-    if (s_t.guess && !f->ground && total > 1) {
+    if (s_t.guess && s_t.plane && !f->ground && total > 1) {
         p += f->gs_kts * 1.852 * ((esp_timer_get_time() - f->fix_us) / 3.6e9) / total;
         p = p > 0.99 ? 0.99 : p;
         geo_gc_point(r->from_lat, r->from_lon, r->to_lat, r->to_lon, p, &la, &lo);
@@ -391,7 +403,9 @@ static void route_draw(lv_event_t *e)
         lv_area_t at = { nx, y - t.y / 2, nx + t.x - 1, y - t.y / 2 + t.y - 1 };
         draw_name(dc, &o, &at, code[i], &font_pl_14);
     }
-    draw_plane(dc, &o, &s_t.f, s_t.x, s_t.y, true);
+    if (s_t.plane) {
+        draw_plane(dc, &o, &s_t.f, s_t.x, s_t.y, true);
+    }
 }
 
 static void render_route(const char *seen)
@@ -409,7 +423,7 @@ static void render_route(const char *seen)
         set(s_t_sub, "");
         return;
     }
-    snprintf(b, sizeof(b), "%s%.0f km left", s_t.guess ? "~" : "", s_t.left_km);
+    snprintf(b, sizeof(b), s_t.plane ? "%s%.0f km left" : "%s%.0f km", s_t.guess && s_t.plane ? "~" : "", s_t.left_km);
     set(s_t_left, b);
     int min = s_t.f.gs_kts > 100 ? (int)(s_t.left_km / (s_t.f.gs_kts * 1.852f) * 60) : 0;
     if (s_t.guess) {
@@ -593,6 +607,77 @@ static void press_cb(lv_event_t *e)
 }
 
 /* hold an aircraft, or its details: follow it, or stop */
+void ui_follow(const char *cs)
+{
+    const flight_t *f = NULL;
+    for (int i = 0; i < s_n; i++) {
+        if (cs[0] && strcmp(s_f[i].callsign, cs) == 0) {
+            f = &s_f[i];
+        }
+    }
+    bool same = strcmp(s_fol.callsign, cs) == 0;
+    memmove(g_cfg.follow, cs, strlen(cs) + 1);
+    if (cs[0]) {
+        strlcpy(g_cfg.last, g_cfg.follow, sizeof(g_cfg.last));
+    }
+    if (f != NULL) {
+        s_fol = *f;
+        s_fol_seen = time(NULL);
+    } else if (!same && cs[0]) {
+        memset(&s_fol, 0, sizeof(s_fol));
+        s_fol_seen = 0;
+    }
+    if (strcmp(s_fol_route.callsign, g_cfg.follow) != 0) {
+        memset(&s_fol_route, 0, sizeof(s_fol_route));
+    }
+    if (s_route.valid && cs[0] && strcmp(s_route.callsign, g_cfg.follow) == 0) {
+        s_fol_route = s_route;
+    }
+    strlcpy(s_sel, f != NULL ? f->hex : !cs[0] && s_n > 0 ? s_f[0].hex : "", sizeof(s_sel));
+    s_hold_until = 0;
+    s_changes++;
+    config_save();
+    redraw_route();
+    render();
+    redraw_radar();
+}
+
+int ui_follow_changes(void)
+{
+    return s_changes;
+}
+
+void ui_follow_status(char *out, size_t n)
+{
+    char alt[24], when[24] = "", way[24] = "";
+    if (!g_cfg.follow[0]) {
+        strlcpy(out, "Not tracking a flight: the radar shows the nearest one.", n);
+        return;
+    }
+    if (strcmp(s_fol_route.callsign, g_cfg.follow) == 0) {
+        snprintf(way, sizeof(way), " from %s to %s", s_fol_route.from, s_fol_route.to);
+    }
+    if (s_fol.callsign[0] == '\0') {
+        snprintf(out, n, "%s%s: not in sight so far. It appears as soon as a receiver hears it.", g_cfg.follow, way);
+        return;
+    }
+    time_t l = s_fol_seen + s_off;
+    struct tm tm;
+    gmtime_r(&l, &tm);
+    if (s_fol_seen > 1700000000) {
+        strftime(when, sizeof(when), ", last seen %H:%M", &tm);
+    }
+    if (s_fol.ground) {
+        strlcpy(alt, "on the ground", sizeof(alt));
+    } else {
+        snprintf(alt, sizeof(alt), g_cfg.metric ? "%d m" : "%d ft",
+                 g_cfg.metric ? (int)(s_fol.alt_ft * 0.3048f) : s_fol.alt_ft);
+    }
+    snprintf(out, n, "%s%s: %s, %.0f km %s of you%s.", g_cfg.follow, way, alt,
+             geo_haversine_km(s_lat, s_lon, s_fol.lat, s_fol.lon),
+             compass(geo_bearing_deg(s_lat, s_lon, s_fol.lat, s_fol.lon)), when);
+}
+
 static void hold_cb(lv_event_t *e)
 {
     lv_point_t p;
@@ -611,28 +696,17 @@ static void hold_cb(lv_event_t *e)
     if (f == NULL && !g_cfg.follow[0]) {
         return;
     }
-    if (f == NULL || followed(f)) {
-        g_cfg.follow[0] = '\0';
-    } else {
-        for (const char *c = f->callsign; *c; c++) {
+    char cs[sizeof(g_cfg.follow)] = "";
+    if (f != NULL && !followed(f)) {
+        strlcpy(cs, f->callsign, sizeof(cs));
+        for (const char *c = cs; *c; c++) {
             if (!isalnum((unsigned char)*c)) {
                 return;           /* goes into a URL */
             }
         }
-        strlcpy(g_cfg.follow, f->callsign, sizeof(g_cfg.follow));
-        s_fol_seen = time(NULL);
-        s_fol = *f;
-        if (s_route.valid && strcmp(s_route.callsign, f->callsign) == 0) {
-            s_fol_route = s_route;
-        }
-        strlcpy(s_sel, f->hex, sizeof(s_sel));
     }
-    s_hold_until = 0;
-    config_save();
+    ui_follow(cs);
     lv_indev_wait_release(lv_indev_get_act());
-    redraw_route();
-    render();
-    redraw_radar();
 }
 
 static void redraw_route(void)

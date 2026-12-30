@@ -36,6 +36,7 @@ typedef struct {
     float lat, lon;
     int   map;                   /* MAP_*; since 0.2 */
     char  follow[10];            /* callsign, or empty */
+    char  last[10];              /* the last one followed, to pick it up again */
 } config_t;
 
 enum { MAP_OFF, MAP_DARK, MAP_LIGHT };
@@ -64,8 +65,12 @@ typedef void (*chunk_fn)(const char *d, int n, void *ctx);
 int  http_stream(const char *url, chunk_fn fn, void *ctx, void **keep);
 void http_close(void **keep);
 bool flights_locate(float *lat, float *lon, int *utc_offset_s);
+/* the local time there; false: not found */
+bool flights_utc_offset(float lat, float lon, int *utc_offset_s);
 int  flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max);
 /* one flight, wherever it is: 1 found, 0 not in sight, -1 no answer */
+/* CX174 to CPA174, where the route service knows it */
+void flights_radio_callsign(char *cs, size_t n);
 int  flights_find(const char *callsign, float lat, float lon, flight_t *out);
 /* false on a transport problem (try again), true with r->valid otherwise */
 bool flights_route(const flight_t *f, route_t *r);
@@ -90,6 +95,10 @@ void ui_set_home(float lat, float lon, int utc_offset_s);
 void ui_set_flights(const flight_t *f, int n, int64_t now_us);
 void ui_set_map(const void *px);                          /* NULL: none */
 void ui_set_route(const route_t *r);
+/* callsign, or "" to stop; the same one again looks it up afresh */
+void ui_follow(const char *callsign);
+int  ui_follow_changes(void);                             /* counts the calls of ui_follow */
+void ui_follow_status(char *out, size_t n);               /* a sentence for the settings page */
 bool ui_followed_route(route_t *out);                     /* false: none known */
 void ui_set_route_map(const void *px, const char *callsign);
 void ui_set_status(const char *problem);                  /* NULL: all well */

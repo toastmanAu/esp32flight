@@ -140,7 +140,27 @@ static esp_err_t page_get(httpd_req_t *r)
         "<style>body{font:17px system-ui;max-width:26em;margin:auto;padding:1em;background:#0b0f1a;color:#eee}"
         "input,select,button{font:inherit;width:100%;box-sizing:border-box;padding:.6em;margin:.3em 0 1em;"
         "border-radius:8px;border:1px solid #456;background:#161c2c;color:#eee}button{background:#4a9eff;color:#000}"
-        "small{color:#9ab}</style><h2>Flight radar setup</h2><form method=post action=/save>"
+        "small{color:#9ab}.two{display:flex;gap:1em}#st{padding:.8em;border-radius:8px;background:#161c2c}"
+        ".two button+button{background:#456;color:#eee}</style>");
+    if (!s_portal) {
+        char st[200];
+        const char *cs = g_cfg.follow[0] ? g_cfg.follow : g_cfg.last;
+        httpd_resp_sendstr_chunk(r,
+            "<h2>Flight tracker</h2><p id=st>");
+        board_lock(-1);
+        ui_follow_status(st, sizeof(st));
+        board_unlock();
+        httpd_resp_sendstr_chunk(r, st);
+        snprintf(b, sizeof(b),
+            "</p><form method=post action=/track><label>Flight <small>(such as CX174 or CPA174)</small>"
+            "<input name=cs maxlength=9 autocapitalize=characters value='%s'></label><div class=two>"
+            "<button name=do value=track>%s</button><button name=do value=stop>Stop</button></div></form>"
+            "<script>setInterval(()=>fetch('/track').then(r=>r.text()).then(t=>st.textContent=t),4000)</script>",
+            cs, cs[0] ? "Track / reload" : "Track");
+        httpd_resp_sendstr_chunk(r, b);
+    }
+    httpd_resp_sendstr_chunk(r,
+        "<h2>Flight radar setup</h2><form method=post action=/save>"
         "<label>Wi-Fi network (2.4 GHz)<input name=ssid list=n maxlength=32 required value='");
     /* never send an empty chunk: that ends the page */
     snprintf(b, sizeof(b), "%s'></label><datalist id=n>", esc(g_cfg.ssid, e, sizeof(e)));
@@ -156,10 +176,6 @@ static esp_err_t page_get(httpd_req_t *r)
         "<label>Map<select name=map><option value=1>dark<option value=2%s>light<option value=0%s>off</select></label>",
         g_cfg.ssid[0] ? "unchanged" : "", g_cfg.radius_km, g_cfg.metric ? " selected" : "",
         g_cfg.map == MAP_LIGHT ? " selected" : "", g_cfg.map == MAP_OFF ? " selected" : "");
-    httpd_resp_sendstr_chunk(r, b);
-    snprintf(b, sizeof(b),
-        "<label>Follow a flight <small>(callsign, such as QFA1; empty: the nearest)</small>"
-        "<input name=follow maxlength=9 autocapitalize=characters value='%s'></label>", g_cfg.follow);
     httpd_resp_sendstr_chunk(r, b);
     char la[16] = "", lo[16] = "";
     if (g_cfg.fixed_loc) {
@@ -208,6 +224,48 @@ static void restart_task(void *arg)
     esp_restart();
 }
 
+static esp_err_t track_get(httpd_req_t *r)
+{
+    char st[200];
+    board_lock(-1);
+    ui_follow_status(st, sizeof(st));
+    board_unlock();
+    httpd_resp_set_type(r, "text/plain; charset=utf-8");
+    return httpd_resp_sendstr(r, st);
+}
+
+static esp_err_t track_post(httpd_req_t *r)
+{
+    char body[80], v[24], cs[sizeof(g_cfg.follow)];
+    int len = 0;
+    if (r->content_len >= sizeof(body)) {
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "too long");
+    }
+    while (len < (int)r->content_len) {
+        int n = httpd_req_recv(r, body + len, r->content_len - len);
+        if (n <= 0) {
+            return ESP_FAIL;
+        }
+        len += n;
+    }
+    body[len] = '\0';
+    size_t k = 0;                /* letters and digits only: it goes into a URL */
+    field(body, "cs", v, sizeof(v));
+    for (const char *q = v; *q && k + 1 < sizeof(cs); q++) {
+        if (isalnum((unsigned char)*q)) {
+            cs[k++] = toupper((unsigned char)*q);
+        }
+    }
+    cs[k] = '\0';
+    field(body, "do", v, sizeof(v));
+    board_lock(-1);
+    ui_follow(strcmp(v, "stop") == 0 ? "" : cs);
+    board_unlock();
+    httpd_resp_set_status(r, "303 See Other");
+    httpd_resp_set_hdr(r, "Location", "/");
+    return httpd_resp_send(r, NULL, 0);
+}
+
 static esp_err_t save_post(httpd_req_t *r)
 {
     char body[700];
@@ -244,15 +302,6 @@ static esp_err_t save_post(httpd_req_t *r)
     if (field(body, "map", v, sizeof(v))) {
         c.map = v[0] == '2' ? MAP_LIGHT : v[0] == '0' ? MAP_OFF : MAP_DARK;
     }
-    if (field(body, "follow", v, sizeof(v))) {
-        size_t k = 0;            /* letters and digits only: it goes into a URL */
-        for (const char *q = v; *q && k + 1 < sizeof(c.follow); q++) {
-            if (isalnum((unsigned char)*q)) {
-                c.follow[k++] = toupper((unsigned char)*q);
-            }
-        }
-        c.follow[k] = '\0';
-    }
     field(body, "lat", v, sizeof(v));
     field(body, "lon", w, sizeof(w));
     c.lat = strtof(v, NULL);
@@ -278,7 +327,7 @@ static esp_err_t redirect(httpd_req_t *r, httpd_err_code_t err)
 void net_web_start(void)
 {
     httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
-    hc.stack_size = 5120;
+    hc.stack_size = 6144;
     hc.max_open_sockets = 3;
     hc.lru_purge_enable = true;
     httpd_handle_t s;
@@ -290,6 +339,12 @@ void net_web_start(void)
     const httpd_uri_t p = { .uri = "/save", .method = HTTP_POST, .handler = save_post };
     httpd_register_uri_handler(s, &g);
     httpd_register_uri_handler(s, &p);
+    if (!s_portal) {
+        const httpd_uri_t tg = { .uri = "/track", .method = HTTP_GET, .handler = track_get };
+        const httpd_uri_t tp = { .uri = "/track", .method = HTTP_POST, .handler = track_post };
+        httpd_register_uri_handler(s, &tg);
+        httpd_register_uri_handler(s, &tp);
+    }
     httpd_register_err_handler(s, HTTPD_404_NOT_FOUND, redirect);
 }
 

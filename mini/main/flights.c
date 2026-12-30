@@ -129,6 +129,23 @@ bool flights_locate(float *lat, float *lon, int *off)
     return strcmp(ok, "success") == 0;
 }
 
+bool flights_utc_offset(float lat, float lon, int *off)
+{
+    char url[128];
+    snprintf(url, sizeof(url), "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
+             "&timezone=auto&forecast_days=1", lat, lon);
+    int st;
+    cJSON *j = get_json(url, 1024, &st);
+    const cJSON *o = cJSON_GetObjectItem(j, "utc_offset_seconds");
+    bool ok = cJSON_IsNumber(o);
+    if (ok) {
+        *off = o->valueint;
+    }
+    cJSON_Delete(j);
+    ESP_LOGI(TAG, "local time: http %d, UTC%+d min", st, *off / 60);
+    return ok;
+}
+
 typedef struct {
     flight_t *out;
     int max, n, seen;
@@ -220,6 +237,7 @@ static void parse_chunk(const char *d, int n, void *ctx)
 }
 
 static void *s_fi;                /* open connection to adsb.fi */
+static int64_t s_due[2];          /* when a source may be asked again */
 
 /* adsb.fi takes a request a second. adsb.lol gives 500 a day per address,
  * so it only stands in, and no more than every 3 minutes. A source that
@@ -230,7 +248,7 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
         { "https://opendata.adsb.fi/api/v3/lat/%.3f/lon/%.3f/dist/%d", 0 },
         { "https://api.adsb.lol/v2/point/%.3f/%.3f/%d", 180 },
     };
-    static int64_t due[2];
+    static int refused[2];
     parser_t *p = malloc(sizeof(*p));
     if (p == NULL) {
         return -1;
@@ -238,7 +256,7 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
     int res = -1;
     for (int t = 0; t < 2 && res < 0; t++) {
         int64_t t0 = esp_timer_get_time();
-        if (t0 < due[t]) {
+        if (t0 < s_due[t]) {
             continue;
         }
         memset(p, 0, sizeof(*p));
@@ -254,10 +272,13 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
         int wait_s = src[t].every_s;
         if (st == 200 && p->depth == 0) {
             res = p->n;
+            refused[t] = 0;
         } else if (st >= 400 && st < 500) {
-            wait_s = 900;
+            /* one minute at first: it may only have been a busy second */
+            wait_s = refused[t] < 4 ? 60 << refused[t] : 900;
+            refused[t]++;
         }
-        due[t] = t0 + wait_s * 1000000LL;
+        s_due[t] = t0 + wait_s * 1000000LL;
     }
     free(p);
     return res;
@@ -265,6 +286,9 @@ int flights_fetch(float lat, float lon, int radius_km, flight_t *out, int max)
 
 int flights_find(const char *callsign, float lat, float lon, flight_t *out)
 {
+    if (esp_timer_get_time() < s_due[0]) {
+        return -1;
+    }
     parser_t *p = calloc(1, sizeof(*p));
     if (p == NULL) {
         return -1;
@@ -283,6 +307,32 @@ int flights_find(const char *callsign, float lat, float lon, flight_t *out)
     return res;
 }
 
+void flights_radio_callsign(char *cs, size_t n)
+{
+    if (strlen(cs) < 3 || !isdigit((unsigned char)cs[2])) {
+        return;                   /* the short form has two characters, then the number */
+    }
+    char url[80], icao[10] = "";
+    snprintf(url, sizeof(url), "https://api.adsbdb.com/v0/callsign/%.9s", cs);
+    int st;
+    cJSON *j = get_json(url, 3072, &st);
+    const cJSON *fr = cJSON_GetObjectItem(cJSON_GetObjectItem(j, "response"), "flightroute");
+    if (fr != NULL) {
+        str(fr, "callsign_icao", icao, sizeof(icao));
+    }
+    cJSON_Delete(j);
+    for (const char *c = icao; *c; c++) {
+        if (!isalnum((unsigned char)*c)) {
+            return;
+        }
+    }
+    if (icao[0]) {
+        ESP_LOGI(TAG, "%s is %s", cs, icao);
+        strlcpy(cs, icao, n);
+    }
+}
+
+/* f->fix_us 0: where the aircraft is, is not known */
 bool flights_route(const flight_t *f, route_t *r)
 {
     memset(r, 0, sizeof(*r));
@@ -314,7 +364,7 @@ bool flights_route(const flight_t *f, route_t *r)
         r->to_lat = num(d, "latitude", 0);
         r->to_lon = num(d, "longitude", 0);
         /* callsigns get reused: drop a route this aircraft cannot be on */
-        r->valid = geo_route_plausible_dir(r->from_lat, r->from_lon, r->to_lat, r->to_lon,
+        r->valid = f->fix_us == 0 || geo_route_plausible_dir(r->from_lat, r->from_lon, r->to_lat, r->to_lon,
                                            f->lat, f->lon, f->track_deg, f->gs_kts, f->vrate_fpm);
     }
     cJSON_Delete(j);

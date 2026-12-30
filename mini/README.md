@@ -39,12 +39,15 @@ The same page is later available on your home network, at the address the displa
 shows while starting. It has no password, so anyone on that network can change
 the settings; it never shows the Wi-Fi password.
 
+At the top is the **flight tracker**: enter a flight, as on the ticket (CX174) or
+by its radio callsign (CPA174), and it is followed at once. The last one is
+remembered, so if you lose it, "Track / reload" brings it back.
+
 | Setting | |
 |---|---|
 | Radar range | 10 to 250 km. At 40 to 60 km there is less crowding |
 | Units | feet and knots, or metres and km/h |
 | Map | dark, light or off |
-| Follow a flight | its callsign, such as QFA1; empty for the nearest |
 | Latitude, longitude | leave empty to be found by internet address, which can be many km out |
 
 ## Use
@@ -91,7 +94,7 @@ aircraft services do not answer. Both clear by themselves.
 | Aircraft | [adsb.fi](https://adsb.fi), every 10 seconds (personal, non-commercial use); [adsb.lol](https://adsb.lol) as a stand-in |
 | Routes | [adsbdb.com](https://www.adsbdb.com) |
 | Map | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) |
-| Location and time zone | [ip-api.com](https://ip-api.com) |
+| Location and time zone | [ip-api.com](https://ip-api.com); the time zone of a location you enter: [Open-Meteo](https://open-meteo.com) |
 
-These services see your internet address, and the aircraft and map services also
-the area you are looking at.
+These services see your internet address, and the aircraft, map and time zone
+services also the area you are looking at.

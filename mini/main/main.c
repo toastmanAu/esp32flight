@@ -62,6 +62,12 @@ static void data_task(void *arg)
         message("Location", "Not found, retrying");
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
+    if (g_cfg.fixed_loc) {
+        /* the internet address may belong to another time zone */
+        for (int i = 0; i < 3 && !flights_utc_offset(lat, lon, &off); i++) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+    }
     static flight_t list[MAX_FLIGHTS + 1], fol;     /* fol: the followed one, out of range */
     int64_t fol_ok = INT64_MIN / 2, fol_next = 0;
     static route_t route;
@@ -81,10 +87,35 @@ static void data_task(void *arg)
     board_lock(-1);
     ui_set_map(map);
     board_unlock();
+    int changes = 0;
+    int64_t asked = 0;
     for (;;) {
         int64_t now = esp_timer_get_time();
         flight_t sel;
+        board_lock(-1);
+        int ch = ui_follow_changes();
+        char want[sizeof(g_cfg.follow)];
+        strlcpy(want, g_cfg.follow, sizeof(want));
+        board_unlock();
+        if (ch != changes) {          /* another flight, or the same afresh */
+            changes = ch;
+            char cs[sizeof(want)];
+            strlcpy(cs, want, sizeof(cs));
+            flights_radio_callsign(cs, sizeof(cs));
+            if (strcmp(cs, want) != 0) {
+                board_lock(-1);
+                if (ui_follow_changes() == ch) {
+                    ui_follow(cs);
+                }
+                board_unlock();
+                continue;
+            }
+            fol_who[0] = fol.callsign[0] = route.callsign[0] = rmap_who[0] = '\0';
+            route_retry = 0;
+            next = asked + 1500000;       /* now, but one request a second */
+        }
         if (now >= next) {
+            asked = now;
             int n = flights_fetch(lat, lon, g_cfg.radius_km, list, MAX_FLIGHTS);
             int total = n;
             char who[sizeof(g_cfg.follow)];
@@ -173,6 +204,12 @@ static void data_task(void *arg)
         }
         board_lock(-1);
         bool have = ui_selected(&sel);
+        if (!have && g_cfg.follow[0] && !known) {
+            /* not in sight, but where it is going can be looked up */
+            memset(&sel, 0, sizeof(sel));
+            strlcpy(sel.callsign, g_cfg.follow, sizeof(sel.callsign));
+            have = true;
+        }
         board_unlock();
         if (have && strcmp(sel.callsign, route.callsign) != 0 && now >= route_retry) {
             route_t r;
