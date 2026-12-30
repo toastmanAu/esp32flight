@@ -31,5 +31,9 @@ const char *ui_map_hex(void);
  * while the full-screen route map is open (preserves manual pan/zoom). */
 void ui_map_update(const aircraft_t *ac, const route_info_t *rt);
 
+/* Bar display only: added to the footer, "" for none ("last seen 13:20").
+ * Set before ui_map_open / ui_map_update. */
+void ui_map_set_note(const char *note);
+
 /* Smoothly reposition the aircraft icon and trail tip between ADS-B polls. */
 void ui_map_set_pos(double lat, double lon, float trk);

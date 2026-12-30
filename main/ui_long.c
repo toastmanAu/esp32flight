@@ -12,7 +12,8 @@
  *
  * Swipe sideways (or BOOT button) steps through the views, a tap on the
  * radar opens the wide map, on the flight its route map, on the logo its
- * photo.
+ * photo. Holding a flight tracks it: it stays selected, wherever it goes,
+ * until the web panel or the settings screen stop that.
  */
 #include "sdkconfig.h"
 #if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
@@ -109,7 +110,10 @@ typedef struct {
     route_info_t route;      /* route.callsign[0] == 0: none known */
     char         airline[NAME_LEN];
     char         iata[10];
+    uint8_t      trk;        /* TRK_*: the tracked flight, always first */
 } shown_flight_t;
+
+enum { TRK_NO, TRK_LIVE, TRK_LOST, TRK_UNSEEN };
 
 /* every positioned aircraft, for the maps */
 typedef struct {
@@ -119,7 +123,7 @@ typedef struct {
     double disp_lat, disp_lon;   /* where it is drawn */
     float  track, gs_kts;
     int    alt_ft;
-    bool   ground;
+    bool   ground, trk;
     uint8_t sprite;
     int64_t t0_ms;
 } target_t;
@@ -130,7 +134,10 @@ typedef struct {
     bool labels;
     float plane_scale;
     tile_job_fn job;
-    lv_obj_t *root, *img, *ring, *home, *trail, *range;
+    lv_obj_t *root, *img, *ring, *home, *trail, *range, *compass[4];
+    float sx[MAX_AIRCRAFT], sy[MAX_AIRCRAFT];   /* where the planes are drawn */
+    lv_point_t off[MAX_AIRCRAFT];               /* their callsigns, relative to that */
+    bool named[MAX_AIRCRAFT];
     lv_obj_t *planes[MAX_AIRCRAFT];
     lv_obj_t *lbls[MAX_AIRCRAFT];
     plane_gfx_t gfx[MAX_AIRCRAFT];
@@ -159,6 +166,18 @@ static int  s_selected = -1;
 static char s_sel_hex[ICAO_HEX_LEN];
 static target_t *s_tg;
 static int  s_tg_count;
+
+/* the flight being tracked, as last seen */
+static struct {
+    char id[12];                 /* empty: tracking is off */
+    bool ever, visible;
+    aircraft_t ac;
+    route_info_t route;
+    int64_t seen_ms;
+    time_t seen;
+} s_trk;
+static int s_near;               /* aircraft within the radius */
+static lv_point_t s_press;
 
 static double s_home_lat, s_home_lon;
 static bool   s_home_ok;
@@ -191,6 +210,9 @@ static lv_obj_t *s_shield;
 static void render_all(void);
 static void apply_view(int v);
 static void amb_close(void);
+
+#define HOLD_DETAIL (-1)
+#define HOLD_MAP    (-2)
 
 /* ---------- small helpers ---------- */
 
@@ -303,6 +325,29 @@ static const char *apt_code(const airport_t *a)
 static const shown_flight_t *selected(void)
 {
     return s_selected >= 0 && s_selected < s_shown_count ? &s_shown[s_selected] : NULL;
+}
+
+static const char *shown_name(const shown_flight_t *sf, char *buf, size_t n)
+{
+    snprintf(buf, n, "%s%s", sf->trk ? LV_SYMBOL_EYE_OPEN " " : "",
+             sf->ac.callsign[0] ? sf->ac.callsign : sf->ac.hex);
+    return buf;
+}
+
+/* "last seen 13:20" */
+static const char *trk_seen(char *buf, size_t n)
+{
+    struct tm tm;
+    char hm[12];
+    if (!s_trk.ever) {
+        strlcpy(buf, "not in sight yet", n);
+    } else if (home_localtime(s_trk.seen, &tm)) {
+        clock_fmt(hm, sizeof(hm), tm.tm_hour, tm.tm_min);
+        snprintf(buf, n, "last seen %s", hm);
+    } else {
+        strlcpy(buf, "out of sight", n);
+    }
+    return buf;
 }
 
 static const route_info_t *route_of(const shown_flight_t *sf)
@@ -498,6 +543,20 @@ static void scope_place_plane(scope_t *s, int i, bool sel)
     const target_t *t = &s_tg[i];
     float x, y;
     scope_project(s, t->disp_lat, t->disp_lon, &x, &y);
+    if (t->trk && (x < 10 || y < 10 || x > s->w - 10 || y > s->h - 10)) {
+        /* out of the picture: at its edge, in the right direction */
+        float hx, hy;
+        scope_project(s, s_home_lat, s_home_lon, &hx, &hy);
+        double b = geo_bearing_deg(s_home_lat, s_home_lon, t->disp_lat, t->disp_lon) * M_PI / 180.0;
+        float dx = sin(b), dy = -cos(b);
+        float kx = fabsf(dx) < 1e-3f ? 1e6f : ((dx > 0 ? s->w - 12 : 12) - hx) / dx;
+        float ky = fabsf(dy) < 1e-3f ? 1e6f : ((dy > 0 ? s->h - 12 : 12) - hy) / dy;
+        float k = LV_MIN(kx, ky);
+        x = hx + dx * k;
+        y = hy + dy * k;
+    }
+    s->sx[i] = x;
+    s->sy[i] = y;
     if (!scope_inside(s, x, y)) {
         show(s->planes[i], false);
         if (s->labels) {
@@ -509,11 +568,70 @@ static void scope_place_plane(scope_t *s, int i, bool sel)
                   sel ? COL_SEL_PLANE : alt_color(t->alt_ft, t->ground),
                   x, y, t->track, s->plane_scale * (sel ? 1.25f : 1.0f));
     if (s->labels) {
-        bool on = t->callsign[0] && !(s_amb && settings_get()->amb_no_labels);
+        bool on = s->named[i] && !(s_amb && settings_get()->amb_no_labels);
         if (on) {
-            lv_obj_set_pos(s->lbls[i], (lv_coord_t)x + 11, (lv_coord_t)y - 6);
+            lv_obj_set_pos(s->lbls[i], (lv_coord_t)x + s->off[i].x, (lv_coord_t)y + s->off[i].y);
         }
         show(s->lbls[i], on);
+    }
+}
+
+static bool overlap(const lv_area_t *a, const lv_area_t *b)
+{
+    return a->x1 <= b->x2 && b->x1 <= a->x2 && a->y1 <= b->y2 && b->y1 <= a->y2;
+}
+
+/* Which callsigns to show, and on which side of the plane: the tracked and
+ * the selected flight first, then the nearest, where they cover nothing. */
+static void scope_name_planes(scope_t *s)
+{
+    static lv_area_t used[MAX_AIRCRAFT + 16];
+    static uint8_t order[MAX_AIRCRAFT];
+    int nu = 0, no = 0;
+    lv_obj_t *const fixed[] = { s->range, s->compass[0], s->compass[1], s->compass[2], s->compass[3],
+                                s == s_wide ? s_w_card : NULL, s == s_wide ? s_w_btns : NULL,
+                                s == s_wide ? s_w_clock : NULL, s == s_wide ? s_w_wx : NULL,
+                                s == s_wide ? s_w_credit : NULL };
+    for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+        if (fixed[i] != NULL && !lv_obj_has_flag(fixed[i], LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_get_coords(fixed[i], &used[nu++]);   /* the maps start at 0, 0 */
+        }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < s_tg_count; i++) {
+            bool first = s_tg[i].trk || strcmp(s_tg[i].hex, s_sel_hex) == 0;
+            if (first == (pass == 0)) {
+                order[no++] = (uint8_t)i;
+            }
+        }
+    }
+    for (int o = 0; o < no; o++) {
+        int i = order[o];
+        s->named[i] = false;
+        if (!s_tg[i].callsign[0] || !scope_inside(s, s->sx[i], s->sy[i])) {
+            continue;
+        }
+        lv_point_t t;
+        lv_txt_get_size(&t, s_tg[i].callsign, &font_pl_10, 0, 0, LV_COORD_MAX, 0);
+        const lv_point_t side[4] = { { 11, -6 }, { -11 - t.x, -6 }, { -t.x / 2, 10 }, { -t.x / 2, -10 - t.y } };
+        for (int k = 0; k < 4 && !s->named[i]; k++) {
+            lv_area_t a = { .x1 = (int)s->sx[i] + side[k].x, .y1 = (int)s->sy[i] + side[k].y };
+            a.x2 = a.x1 + t.x;
+            a.y2 = a.y1 + t.y;
+            bool ok = a.x1 >= 0 && a.y1 >= 0 && a.x2 < s->w && a.y2 < s->h;
+            for (int u = 0; u < nu && ok; u++) {
+                ok = !overlap(&a, &used[u]);
+            }
+            for (int j = 0; j < s_tg_count && ok; j++) {
+                const lv_area_t pl = { (int)s->sx[j] - 7, (int)s->sy[j] - 7, (int)s->sx[j] + 7, (int)s->sy[j] + 7 };
+                ok = j == i || !overlap(&a, &pl);
+            }
+            if (ok) {
+                s->named[i] = true;
+                s->off[i] = side[k];
+                used[nu++] = a;
+            }
+        }
     }
 }
 
@@ -542,8 +660,11 @@ static void scope_render(scope_t *s)
     lv_obj_set_pos(s->home, (int)hx - 3, (int)hy - 3);
     lv_obj_set_size(s->ring, 2 * r, 2 * r);
     lv_obj_set_pos(s->ring, (int)hx - r, (int)hy - r);
-    char buf[24];
-    snprintf(buf, sizeof(buf), "%.0f %s", units_dist(scope_range_km(s)), units_dist_unit());
+    char buf[48];
+    int n0 = snprintf(buf, sizeof(buf), "%.0f %s", units_dist(scope_range_km(s)), units_dist_unit());
+    if (s == s_wide) {
+        snprintf(buf + n0, sizeof(buf) - n0, " \xC2\xB7 %d plane%s", s_near, s_near == 1 ? "" : "s");
+    }
     set_text(s->range, buf);
 
     int sel = -1;
@@ -564,6 +685,12 @@ static void scope_render(scope_t *s)
             lv_obj_set_style_text_color(s->lbls[i], is_sel ? COL_SEL_PLANE : COL_TEXT, 0);
         }
         scope_place_plane(s, i, is_sel);
+    }
+    if (s->labels) {
+        scope_name_planes(s);
+        for (int i = 0; i < s_tg_count; i++) {
+            scope_place_plane(s, i, i == sel);
+        }
     }
 
     int n = 0;
@@ -627,6 +754,15 @@ static scope_t *scope_create(lv_obj_t *parent, int w, int h, bool labels, float 
     s->range = label(s->root, &font_pl_10, COL_TEXT, 0, 0);
     lv_obj_set_style_text_opa(s->range, LV_OPA_80, 0);
     lv_obj_align(s->range, LV_ALIGN_TOP_LEFT, 4, 2);
+    static const struct { char t[2]; lv_align_t al; int x, y; } side[4] = {
+        { "N", LV_ALIGN_TOP_MID, 0, 1 }, { "E", LV_ALIGN_RIGHT_MID, -3, 0 },
+        { "S", LV_ALIGN_BOTTOM_MID, 0, -1 }, { "W", LV_ALIGN_LEFT_MID, 3, 0 } };
+    for (int i = 0; i < 4; i++) {
+        s->compass[i] = label(s->root, &font_pl_10, COL_TEXT, 0, 0);
+        lv_label_set_text(s->compass[i], side[i].t);
+        lv_obj_align(s->compass[i], side[i].al, w > h && i == 1 ? -52 : side[i].x,   /* left of the zoom buttons */
+                     side[i].y);
+    }
     return s;
 }
 
@@ -644,8 +780,9 @@ static void render_detail(void)
     const route_info_t *rt = route_of(sf);
     char buf[160], a[40];
 
-    set_text(s_cs, ac->callsign[0] ? ac->callsign : ac->hex);
-    set_text(s_type, ac->type_icao);
+    const bool here = sf->trk != TRK_UNSEEN;
+    set_text(s_cs, shown_name(sf, buf, sizeof(buf)));
+    set_text(s_type, sf->trk ? "" : ac->type_icao);   /* no room beside the eye */
 
     const char *model = ac->type_desc[0] ? ac->type_desc : "";
     snprintf(buf, sizeof(buf), "%s%s%s%s%s", sf->airline,
@@ -681,13 +818,24 @@ static void render_detail(void)
             if (home_localtime(time(NULL) + (time_t)mins * 60, &tm)) {
                 char hm[12];
                 clock_fmt(hm, sizeof(hm), tm.tm_hour, tm.tm_min);
-                snprintf(eta, sizeof(eta), "~%d min (%s)", mins, hm);
+                if (mins < 90) {
+                    snprintf(eta, sizeof(eta), "~%d min (%s)", mins, hm);
+                } else {
+                    snprintf(eta, sizeof(eta), "~%dh%02d (%s)", mins / 60, mins % 60, hm);
+                }
             } else {
                 snprintf(eta, sizeof(eta), "~%d min", mins);
             }
         }
         snprintf(buf, sizeof(buf), L()->km_to_go_fmt, (int)(p * 100.0), units_dist(rem),
                  units_dist_unit(), eta[0] ? "  -  " : "", eta);
+        if (!here) {
+            lv_bar_set_value(s_bar, 0, LV_ANIM_OFF);
+            snprintf(buf, sizeof(buf), "%.0f %s",
+                     units_dist(geo_haversine_km(rt->origin.lat, rt->origin.lon,
+                                                 rt->destination.lat, rt->destination.lon)),
+                     units_dist_unit());
+        }
         set_text(s_prog, buf);
     } else {
         set_text(s_prog, L()->route_unknown);
@@ -701,9 +849,12 @@ static void render_detail(void)
     set_text(s_val[0], ac->on_ground ? L()->ground : units_alt(ac->alt_baro_ft, a, sizeof(a)));
     set_text(s_val[1], units_speed(ac->gs_kts, a, sizeof(a)));
     set_text(s_val[2], units_vrate(ac->baro_rate_fpm, a, sizeof(a)));
-    snprintf(a, sizeof(a), "%.1f %s", units_dist(ac->dist_nm >= 0 ? ac->dist_nm * 1.852 : 0.0),
-             units_dist_unit());
+    double far = units_dist(ac->dist_nm >= 0 ? ac->dist_nm * 1.852 : 0.0);
+    snprintf(a, sizeof(a), far < 100 ? "%.1f %s" : "%.0f %s", far, units_dist_unit());
     set_text(s_val[3], a);
+    for (int i = 0; i < 4 && !here; i++) {
+        set_text(s_val[i], "--");
+    }
 
     /* spotter line: where to look, then the flyover prediction */
     buf[0] = '\0';
@@ -721,6 +872,13 @@ static void render_detail(void)
                      units_dist_unit());
             strlcat(buf, " \xC2\xB7 ", sizeof(buf));
             strlcat(buf, c, sizeof(buf));
+        }
+    }
+    if (sf->trk >= TRK_LOST) {
+        trk_seen(buf, sizeof(buf));
+        buf[0] = (char)toupper((unsigned char)buf[0]);
+        if (here && rt != NULL && !ac->on_ground) {
+            strlcat(buf, ", position estimated", sizeof(buf));
         }
     }
     set_text(s_look, buf);
@@ -779,20 +937,28 @@ static void render_list(void)
             lv_obj_set_style_text_color(r->dist, c, 0);
             lv_obj_set_style_text_color(r->alt, c, 0);
         }
-        set_text(r->cs, ac->callsign[0] ? ac->callsign : ac->hex);
+        set_text(r->cs, shown_name(sf, buf, sizeof(buf)));
         lv_color_t cc = ac->military ? COL_WARN : COL_TEXT;
         if (lv_obj_get_style_text_color(r->cs, 0).full != cc.full) {
             lv_obj_set_style_text_color(r->cs, cc, 0);
         }
-        snprintf(buf, sizeof(buf), "%.1f %s",
-                 units_dist(ac->dist_nm >= 0 ? ac->dist_nm * 1.852 : 0.0), units_dist_unit());
-        set_text(r->dist, buf);
+        double far = units_dist(ac->dist_nm >= 0 ? ac->dist_nm * 1.852 : 0.0);
+        snprintf(buf, sizeof(buf), far < 100 ? "%.1f %s" : "%.0f %s", far, units_dist_unit());
+        set_text(r->dist, sf->trk == TRK_UNSEEN ? "" : buf);
         snprintf(buf, sizeof(buf), "%s%s",
                  ac->on_ground ? L()->ground : units_alt(ac->alt_baro_ft, a, sizeof(a)),
                  ac->on_ground ? "" : ac->baro_rate_fpm > 250 ? " " LV_SYMBOL_UP
                                     : ac->baro_rate_fpm < -250 ? " " LV_SYMBOL_DOWN : "");
+        if (sf->trk >= TRK_LOST) {
+            trk_seen(buf, sizeof(buf));
+            if (s_trk.ever && strncmp(buf, "last ", 5) == 0) {
+                memmove(buf, buf + 5, strlen(buf + 5) + 1);    /* the row is narrow */
+            }
+        }
         set_text(r->alt, buf);
-        if (rt != NULL) {
+        if (sf->trk == TRK_UNSEEN) {
+            set_text(r->route, "");
+        } else if (rt != NULL) {
             snprintf(buf, sizeof(buf), "%s-%s", apt_code(&rt->origin), apt_code(&rt->destination));
             set_text(r->route, buf);
         } else {
@@ -812,18 +978,18 @@ static void render_list(void)
 
 static void render_wide(void)
 {
-    scope_render(s_wide);
     const shown_flight_t *sf = selected();
     show(s_w_card, sf != NULL && !s_amb);
     show(s_w_btns, !s_amb);
     show(s_wide->range, !s_amb);
     if (sf == NULL) {
+        scope_render(s_wide);
         return;
     }
     const route_info_t *rt = route_of(sf);
     char buf[128], a[24], b[24];
-    snprintf(buf, sizeof(buf), "%s  %s", sf->ac.callsign[0] ? sf->ac.callsign : sf->ac.hex,
-             sf->ac.type_icao);
+    char name[24];
+    snprintf(buf, sizeof(buf), "%s  %s", shown_name(sf, name, sizeof(name)), sf->ac.type_icao);
     set_text(s_w_title, buf);
     size_t n = 0;
     buf[0] = '\0';
@@ -834,7 +1000,12 @@ static void render_wide(void)
     snprintf(buf + n, sizeof(buf) - n, "%s \xC2\xB7 %s",
              sf->ac.on_ground ? L()->ground : units_alt(sf->ac.alt_baro_ft, a, sizeof(a)),
              units_speed(sf->ac.gs_kts, b, sizeof(b)));
+    if (sf->trk >= TRK_LOST) {
+        trk_seen(buf + n, sizeof(buf) - n);
+    }
     set_text(s_w_info, buf);
+    lv_obj_update_layout(s_w_card);    /* callsigns keep clear of it */
+    scope_render(s_wide);
 }
 
 static void render_stats(void)
@@ -938,8 +1109,16 @@ static void open_route_map(void)
 {
     const shown_flight_t *sf = selected();
     if (sf != NULL) {
+        char note[32] = "";
+        ui_map_set_note(sf->trk >= TRK_LOST ? trk_seen(note, sizeof(note)) : "");
         ui_map_open(&sf->ac, route_of(sf));
     }
+}
+
+/* the nearest aircraft in the list, which the tracked one may precede */
+static int nearest_idx(void)
+{
+    return s_shown_count > 1 && s_shown[0].trk ? 1 : 0;
 }
 
 void ui_set_view(int mode)
@@ -951,7 +1130,7 @@ void ui_set_view(int mode)
     if (mode == VIEW_MAP || mode == 5) {
         open_route_map();
     } else if (mode == 6) {
-        if (sf != NULL) {
+        if (sf != NULL && sf->trk != TRK_UNSEEN) {
             ui_photo_open(sf->ac.hex, sf->ac.callsign);
         }
     } else {
@@ -1093,12 +1272,13 @@ static void wake_eval(bool from_poll)
     }
     int rad = c->wake_radius_nm >= 1 ? c->wake_radius_nm : 5;
     uint32_t idle = lv_disp_get_inactive_time(NULL);
-    s_wake_in_rad = s_shown_count > 0 && s_shown[0].ac.dist_nm >= 0 &&
-                    s_shown[0].ac.dist_nm <= rad;
+    int near = nearest_idx();
+    s_wake_in_rad = s_shown_count > 0 && s_shown[near].ac.dist_nm >= 0 &&
+                    s_shown[near].ac.dist_nm <= rad;
     if (s_wake_in_rad) {
         s_wake_last_ms = now_ms();
         if (s_bl_off || (from_poll && idle >= 30000 && !ui_settings_is_open())) {
-            select_idx(0, true);
+            select_idx(near, true);
         }
         if (s_bl_off) {
             screen_on();
@@ -1149,7 +1329,7 @@ static void cycle_timer_cb(lv_timer_t *t)
 {
     (void)t;
     const settings_t *c = settings_get();
-    if (s_shown_count == 0 || c->follow_mode || c->pin_nearest || s_view == VIEW_STATS ||
+    if (s_shown_count == 0 || s_trk.id[0] || c->follow_mode || c->pin_nearest || s_view == VIEW_STATS ||
         (c->wake_display && s_wake_in_rad) || ui_map_hex() != NULL || ui_settings_is_open() ||
         lv_disp_get_inactive_time(NULL) < CYCLE_HOLD_MS) {
         return;
@@ -1218,6 +1398,8 @@ static void small_click_cb(lv_event_t *e)
     apply_view(VIEW_RADAR);
 }
 
+static int wide_plane_under_finger(void);
+
 static void wide_click_cb(lv_event_t *e)
 {
     (void)e;
@@ -1225,6 +1407,16 @@ static void wide_click_cb(lv_event_t *e)
         amb_close();
         return;
     }
+    int best = wide_plane_under_finger();
+    if (best >= 0) {
+        select_idx(best, true);
+    } else {
+        apply_view(VIEW_DETAIL);
+    }
+}
+
+static int wide_plane_under_finger(void)
+{
     lv_point_t p;
     lv_indev_get_point(lv_indev_get_act(), &p);
     int best = -1;
@@ -1234,8 +1426,7 @@ static void wide_click_cb(lv_event_t *e)
             if (strcmp(s_shown[i].ac.hex, s_tg[j].hex) != 0) {
                 continue;
             }
-            float x, y;
-            scope_project(s_wide, s_tg[j].disp_lat, s_tg[j].disp_lon, &x, &y);
+            float x = s_wide->sx[j], y = s_wide->sy[j];
             float d = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y);
             if (d < bd) {
                 bd = d;
@@ -1243,11 +1434,57 @@ static void wide_click_cb(lv_event_t *e)
             }
         }
     }
-    if (best >= 0) {
-        select_idx(best, true);
-    } else {
-        apply_view(VIEW_DETAIL);
+    return best;
+}
+
+static void press_cb(lv_event_t *e)
+{
+    (void)e;
+    lv_indev_get_point(lv_indev_get_act(), &s_press);
+}
+
+/* Holding a flight tracks it. It never stops or changes tracking: a finger
+ * resting on the glass must not lose the flight. */
+static void hold_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);     /* a row, or HOLD_* */
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+    if (s_trk.id[0] || s_amb || LV_ABS(p.x - s_press.x) > 12 || LV_ABS(p.y - s_press.y) > 12) {
+        return;
     }
+    i = i == HOLD_DETAIL ? s_selected : i == HOLD_MAP ? wide_plane_under_finger() : i;
+    if (i < 0 || i >= s_shown_count) {
+        return;
+    }
+    const aircraft_t *ac = &s_shown[i].ac;
+    const char *id = ac->callsign[0] ? ac->callsign : ac->hex;
+    for (const char *q = id; *q; q++) {
+        if (!isalnum((unsigned char)*q)) {
+            id = ac->hex;         /* it goes into a URL */
+            break;
+        }
+    }
+    lv_indev_wait_release(lv_indev_get_act());   /* no click on lift */
+    settings_t *c = settings_get();
+    strlcpy(c->track_id, id, sizeof(c->track_id));
+    c->track_on = true;
+    settings_save();
+    ui_set_tracked(id, ac);
+    s_shown[i].trk = TRK_LIVE;    /* first in the list from the next poll */
+    for (int j = 0; j < s_tg_count; j++) {
+        s_tg[j].trk = strcmp(s_tg[j].hex, ac->hex) == 0;
+    }
+    select_idx(i, true);
+    char t[32];
+    snprintf(t, sizeof(t), LV_SYMBOL_EYE_OPEN " Tracking %s", id);
+    ui_toast(t);
+}
+
+static void hold_events(lv_obj_t *o, int what)
+{
+    lv_obj_add_event_cb(o, press_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(o, hold_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)what);
 }
 
 static void zoom_by(double f)
@@ -1273,7 +1510,7 @@ static void logo_click_cb(lv_event_t *e)
 {
     (void)e;
     const shown_flight_t *sf = selected();
-    if (sf != NULL) {
+    if (sf != NULL && sf->trk != TRK_UNSEEN) {
         ui_photo_open(sf->ac.hex, sf->ac.callsign);
     }
 }
@@ -1349,6 +1586,7 @@ static void build_detail(void)
 
     lv_obj_t *d = s_detail = box(s_dash, DET_X, 0, DET_W, SCR_H);
     lv_obj_add_event_cb(d, detail_click_cb, LV_EVENT_CLICKED, NULL);
+    hold_events(d, HOLD_DETAIL);
 
     s_badge = box(d, 0, 4, 40, 40);
     lv_obj_set_style_bg_color(s_badge, COL_ROW, 0);
@@ -1429,6 +1667,7 @@ static void build_right(void)
         lv_obj_set_style_radius(w->box, 5, 0);
         lv_obj_add_flag(w->box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(w->box, row_click_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        hold_events(w->box, i);
         w->logo = lv_img_create(w->box);
         lv_img_set_pivot(w->logo, 0, 0);
         lv_img_set_zoom(w->logo, 256 * 27 / 90);
@@ -1457,6 +1696,7 @@ static void build_wide(lv_obj_t *scr)
     lv_obj_t *r = s_wide->root;
     view_root(r);
     lv_obj_add_event_cb(r, wide_click_cb, LV_EVENT_CLICKED, NULL);
+    hold_events(r, HOLD_MAP);
     pill(s_wide->range);
 
     s_w_clock = pill(label(r, &lv_font_montserrat_16, COL_TEXT, 0, 0));
@@ -1551,7 +1791,7 @@ void ui_init(void)
 
     s_dash = box(scr, 0, 0, SCR_W, SCR_H);
     view_root(s_dash);
-    s_small = scope_create(s_dash, SCR_H, SCR_H, false, 0.62f, small_job);
+    s_small = scope_create(s_dash, SCR_H, SCR_H, true, 0.62f, small_job);
     lv_obj_add_event_cb(s_small->root, small_click_cb, LV_EVENT_CLICKED, NULL);
     build_detail();
     build_right();
@@ -1579,6 +1819,100 @@ void ui_set_home(double lat, double lon)
     ESP_LOGI(TAG, "home set");
 }
 
+void ui_set_tracked(const char *id, const aircraft_t *ac)
+{
+    if (id == NULL || strcmp(id, s_trk.id) != 0) {
+        memset(&s_trk, 0, sizeof(s_trk));
+        if (id == NULL) {
+            return;
+        }
+        strlcpy(s_trk.id, id, sizeof(s_trk.id));
+    }
+    s_trk.visible = ac != NULL;
+    if (ac != NULL) {
+        s_trk.ever = true;
+        s_trk.ac = *ac;
+        s_trk.seen = time(NULL);
+        s_trk.seen_ms = now_ms();
+    }
+    const route_info_t *rt = s_trk.ever ? plausible_route(&s_trk.ac) : routes_get_cached(id);
+    if (rt != NULL && rt->valid) {
+        s_trk.route = *rt;
+    }
+}
+
+/* The tracked flight now: as reported, or moved on along its route at its
+ * last speed while nobody hears it. */
+static void tracked_now(aircraft_t *ac)
+{
+    *ac = s_trk.ac;
+    if (!s_trk.ever) {
+        strlcpy(ac->callsign, s_trk.id, sizeof(ac->callsign));
+        strlcpy(ac->hex, "?", sizeof(ac->hex));
+        ac->dist_nm = -1;
+        return;
+    }
+    const route_info_t *r = &s_trk.route;
+    if (s_trk.visible || !r->valid || ac->on_ground) {
+        return;
+    }
+    double total = geo_haversine_km(r->origin.lat, r->origin.lon, r->destination.lat, r->destination.lon);
+    if (total < 1) {
+        return;
+    }
+    double p = geo_progress(r->origin.lat, r->origin.lon, r->destination.lat, r->destination.lon,
+                            ac->lat, ac->lon);
+    p = LV_MIN(0.99, p + ac->gs_kts * 1.852 * ((now_ms() - s_trk.seen_ms) / 3.6e6) / total);
+    geo_gc_point(r->origin.lat, r->origin.lon, r->destination.lat, r->destination.lon, p,
+                 &ac->lat, &ac->lon);
+    ac->track_deg = (float)geo_bearing_deg(ac->lat, ac->lon, r->destination.lat, r->destination.lon);
+    ac->dist_nm = (float)(geo_haversine_km(s_home_lat, s_home_lon, ac->lat, ac->lon) / 1.852);
+    ac->dir_deg = (float)geo_bearing_deg(s_home_lat, s_home_lon, ac->lat, ac->lon);
+    ac->baro_rate_fpm = 0;
+}
+
+void ui_tracked_info(char *out, size_t n)
+{
+    char seen[32], alt[24], rt[16] = "";
+    if (s_trk.route.valid) {
+        snprintf(rt, sizeof(rt), " %s-%s", apt_code(&s_trk.route.origin), apt_code(&s_trk.route.destination));
+    }
+    trk_seen(seen, sizeof(seen));
+    if (!s_trk.id[0] || strcmp(s_trk.id, settings_get()->track_id) != 0) {
+        out[0] = '\0';            /* chosen a moment ago */
+    } else if (!s_trk.ever) {
+        snprintf(out, n, "%s%s: %s", s_trk.id, rt, seen);
+    } else {
+        snprintf(out, n, "%s%s: %s, %.0f %s %s, %s", s_trk.id, rt,
+                 s_trk.ac.on_ground ? "on the ground" : units_alt(s_trk.ac.alt_baro_ft, alt, sizeof(alt)),
+                 units_dist(s_trk.ac.dist_nm * 1.852), units_dist_unit(),
+                 lang_compass((int)s_trk.ac.dir_deg), seen);
+    }
+}
+
+static void fill_shown(shown_flight_t *sf, const aircraft_t *ac)
+{
+    memset(sf, 0, sizeof(*sf));
+    sf->ac = *ac;
+    const route_info_t *rt = plausible_route(ac);
+    if (rt != NULL) {
+        sf->route = *rt;
+    }
+    const char *fa = faflight_get_cached(ac->callsign);
+    if (fa != NULL) {
+        strlcpy(sf->iata, fa, sizeof(sf->iata));
+    }
+    char code[4];
+    if (rt != NULL && rt->valid && rt->airline_name[0]) {
+        strlcpy(sf->airline, rt->airline_name, sizeof(sf->airline));
+    } else if (airline_code(sf, code)) {
+        const char *name = airlines_get_cached(code);
+        if (name != NULL) {
+            strlcpy(sf->airline, name, sizeof(sf->airline));
+        }
+    }
+}
+
 void ui_update(const aircraft_list_t *list)
 {
     const settings_t *c = settings_get();
@@ -1590,9 +1924,15 @@ void ui_update(const aircraft_list_t *list)
     memcpy(old, s_tg, sizeof(old[0]) * nold);
     s_tg_count = 0;
     int64_t now = now_ms();
-    for (int i = 0; i < list->count && i < MAX_AIRCRAFT; i++) {
-        const aircraft_t *ac = &list->ac[i];
-        if (!ac->has_pos) {
+    aircraft_t trk;
+    const bool tracking = s_trk.id[0] != '\0';
+    if (tracking) {
+        tracked_now(&trk);
+    }
+    /* the tracked one first, then the list without it */
+    for (int i = tracking ? -1 : 0; i < list->count && s_tg_count < MAX_AIRCRAFT; i++) {
+        const aircraft_t *ac = i < 0 ? &trk : &list->ac[i];
+        if (!ac->has_pos || (i >= 0 && tracking && strcmp(ac->hex, trk.hex) == 0)) {
             continue;
         }
         target_t *t = &s_tg[s_tg_count++];
@@ -1604,6 +1944,7 @@ void ui_update(const aircraft_list_t *list)
         t->gs_kts = ac->gs_kts;
         t->alt_ft = ac->alt_baro_ft;
         t->ground = ac->on_ground;
+        t->trk = i < 0;
         t->sprite = (uint8_t)flight_sprite(ac);
         t->t0_ms = now - (int64_t)(LV_CLAMP(0.0f, ac->seen_pos_s, 20.0f) * 1000.0f);
         if (!c->smooth_motion) {
@@ -1621,34 +1962,24 @@ void ui_update(const aircraft_list_t *list)
         }
     }
 
-    /* list: sorted by distance, limited to the search radius except when
-     * tracking one flight anywhere */
-    bool single = c->track_on && c->track_id[0] && list->count == 1;
-    s_shown_count = 0;
-    for (int i = 0; i < list->count && s_shown_count < MAX_SHOWN; i++) {
+    /* list: the tracked flight, then by distance within the search radius */
+    s_shown_count = s_near = 0;
+    if (tracking) {
+        shown_flight_t *sf = &s_shown[s_shown_count++];
+        fill_shown(sf, &trk);
+        sf->trk = !s_trk.ever ? TRK_UNSEEN : s_trk.visible ? TRK_LIVE : TRK_LOST;
+        if (s_trk.route.valid) {
+            sf->route = s_trk.route;
+        }
+    }
+    for (int i = 0; i < list->count; i++) {
         const aircraft_t *ac = &list->ac[i];
-        if (!single && ac->dist_nm > (float)c->radius_nm) {
+        if (ac->dist_nm > (float)c->radius_nm) {
             break;
         }
-        shown_flight_t *sf = &s_shown[s_shown_count++];
-        memset(sf, 0, sizeof(*sf));
-        sf->ac = *ac;
-        const route_info_t *rt = plausible_route(ac);
-        if (rt != NULL) {
-            sf->route = *rt;
-        }
-        const char *fa = faflight_get_cached(ac->callsign);
-        if (fa != NULL) {
-            strlcpy(sf->iata, fa, sizeof(sf->iata));
-        }
-        char code[4];
-        if (rt != NULL && rt->valid && rt->airline_name[0]) {
-            strlcpy(sf->airline, rt->airline_name, sizeof(sf->airline));
-        } else if (airline_code(sf, code)) {
-            const char *name = airlines_get_cached(code);
-            if (name != NULL) {
-                strlcpy(sf->airline, name, sizeof(sf->airline));
-            }
+        s_near++;
+        if (s_shown_count < MAX_SHOWN && !(tracking && strcmp(ac->hex, trk.hex) == 0)) {
+            fill_shown(&s_shown[s_shown_count++], ac);
         }
     }
 
@@ -1661,13 +1992,24 @@ void ui_update(const aircraft_list_t *list)
         }
     }
     if (s_shown_count > 0 &&
-        (s_selected < 0 || (c->pin_nearest && lv_disp_get_inactive_time(NULL) > 30000U))) {
-        s_selected = 0;
+        (s_selected < 0 || ((c->pin_nearest || tracking) && lv_disp_get_inactive_time(NULL) > 30000U))) {
+        s_selected = 0;           /* the tracked one, or the nearest */
         strlcpy(s_sel_hex, s_shown[0].ac.hex, sizeof(s_sel_hex));
     }
     render_all();
 
     const char *mh = ui_map_hex();
+    if (mh != NULL && tracking && (mh[0] == '?' || strcmp(mh, trk.hex) == 0)) {
+        char note[32] = "";
+        ui_map_set_note(s_shown[0].trk >= TRK_LOST ? trk_seen(note, sizeof(note)) : "");
+        if (strcmp(mh, trk.hex) != 0) {
+            ui_map_close();       /* it came into sight: once more, with a plane */
+            ui_map_open(&trk, route_of(&s_shown[0]));
+        } else {
+            ui_map_update(&trk, route_of(&s_shown[0]));
+        }
+        mh = NULL;
+    }
     for (int i = 0; mh != NULL && i < list->count; i++) {
         if (strcmp(list->ac[i].hex, mh) == 0) {
             ui_map_update(&list->ac[i], plausible_route(&list->ac[i]));

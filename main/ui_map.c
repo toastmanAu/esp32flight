@@ -396,6 +396,36 @@ static void refresh_plane_pos(double lat, double lon, float trk, bool update_sty
     }
 }
 
+static char s_note[48];
+
+void ui_map_set_note(const char *note)
+{
+    strlcpy(s_note, note, sizeof(s_note));
+}
+
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* the part already flown, over the whole route */
+static lv_obj_t *s_flown;
+static lv_point_t s_flown_pts[PATH_PTS + 1];
+static int s_path_n;
+
+static void refresh_flown(double lat, double lon)
+{
+    if (s_flown == NULL || !s_ac.has_pos) {
+        return;
+    }
+    double p = geo_progress(s_rt.origin.lat, s_rt.origin.lon, s_rt.destination.lat,
+                            s_rt.destination.lon, lat, lon);
+    int n = LV_CLAMP(1, (int)(p * (PATH_PTS - 1)) + 1, s_path_n);
+    memcpy(s_flown_pts, s_path, n * sizeof(s_path[0]));
+    if (n < s_path_n || s_path_n == PATH_PTS) {
+        project(lat, lon, &s_flown_pts[n].x, &s_flown_pts[n].y);
+        n++;
+    }
+    lv_line_set_points(s_flown, s_flown_pts, n);
+}
+#endif
+
 static void refresh_footer(void)
 {
     if (s_footer_lbl == NULL) {
@@ -410,13 +440,34 @@ static void refresh_footer(void)
                                    ac->lat, ac->lon);
         double remaining = geo_haversine_km(ac->lat, ac->lon,
                                             rt->destination.lat, rt->destination.lon);
-        char tail[64];
+        char tail[96], eta[24] = "";
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+        if (ac->gs_kts > 100) {
+            int m = (int)(remaining / (ac->gs_kts * 1.852) * 60.0 + 0.5);
+            snprintf(eta, sizeof(eta), m < 60 ? "%d min" : "%d h %02d min", m < 60 ? m : m / 60, m % 60);
+        }
+#endif
         snprintf(tail, sizeof(tail), L()->km_to_go_fmt, (int)(prog * 100.0),
-                 units_dist(remaining), units_dist_unit(), "", "");
-        snprintf(foot, sizeof(foot), "%.28s " LV_SYMBOL_RIGHT " %.28s   -   %.60s",
+                 units_dist(remaining), units_dist_unit(), eta[0] ? "  -  " : "", eta);
+        if (!ac->has_pos) {
+            snprintf(tail, sizeof(tail), "%.0f %s",
+                     units_dist(geo_haversine_km(rt->origin.lat, rt->origin.lon,
+                                                 rt->destination.lat, rt->destination.lon)),
+                     units_dist_unit());
+        }
+        if (s_note[0]) {
+            strlcat(tail, "  -  ", sizeof(tail));
+            strlcat(tail, s_note, sizeof(tail));
+        }
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+        /* no cities: the title has the airports, the map credit needs room */
+        strlcpy(foot, tail, sizeof(foot));
+#else
+        snprintf(foot, sizeof(foot), "%.28s " LV_SYMBOL_RIGHT " %.28s   -   %.90s",
                  rt->origin.city[0] ? rt->origin.city : rt->origin.name,
                  rt->destination.city[0] ? rt->destination.city : rt->destination.name,
                  tail);
+#endif
     } else {
         char ua[20], us[20];
         snprintf(foot, sizeof(foot), "%s   %s   %s",
@@ -499,6 +550,9 @@ static void build_content(void)
     s_plane_lbl = NULL;
     s_footer_lbl = NULL;
     s_trail_n = 0;
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    s_flown = NULL;
+#endif
 
     /* Header */
     char title[200];
@@ -566,11 +620,21 @@ static void build_content(void)
             geo_gc_point(rt->origin.lat, rt->origin.lon,
                          rt->destination.lat, rt->destination.lon,
                          (double)i / (PATH_PTS - 1), &lat, &lon);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+            /* the tile view is continuous over the date line, the bundled
+             * world picture is not */
+            (void)prev_lon;
+            project(lat, lon, &x, &y);
+            if (i > 0 && split == PATH_PTS && abs(x - s_path[i - 1].x) > MAP_W / 2) {
+                split = i;
+            }
+#else
             if (i > 0 && split == PATH_PTS && fabs(lon - prev_lon) > 180.0) {
                 split = i;
             }
             prev_lon = lon;
             project(lat, lon, &x, &y);
+#endif
             s_path[i].x = x;
             s_path[i].y = y;
         }
@@ -586,6 +650,16 @@ static void build_content(void)
         lv_obj_set_style_line_width(line, 3, 0);
         lv_obj_set_style_line_color(line, COL_ACCENT, 0);
         lv_obj_set_style_line_rounded(line, true, 0);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+        s_path_n = split;
+        lv_obj_set_style_line_width(line, 2, 0);
+        lv_obj_set_style_line_color(line, COL_DIM, 0);
+        s_flown = lv_line_create(s_overlay);
+        lv_obj_set_style_line_width(s_flown, 3, 0);
+        lv_obj_set_style_line_color(s_flown, COL_ACCENT, 0);
+        lv_obj_set_style_line_rounded(s_flown, true, 0);
+        refresh_flown(ac->lat, ac->lon);
+#endif
 
         /* Markers + labels */
         project(rt->origin.lat, rt->origin.lon, &x, &y);
@@ -830,6 +904,9 @@ void ui_map_update(const aircraft_t *ac, const route_info_t *rt)
     }
     refresh_trail();
     refresh_plane_pos(s_ac.lat, s_ac.lon, s_ac.track_deg, true);
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    refresh_flown(s_ac.lat, s_ac.lon);
+#endif
     refresh_footer();
 }
 

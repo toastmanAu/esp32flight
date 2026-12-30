@@ -25,10 +25,19 @@
 #include "input_ctl.h"
 #include "airports.h"
 #include "airspace.h"
+#include "flight_task.h"
 #include "ui.h"
 #include "ui_settings.h"
 #include "flight_model.h"
 #include "waveshare_rgb_lcd_port.h"
+
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+#define TRACK_INPUT "<input id='trk_id' placeholder='CX174, CPA174, reg or hex' maxlength='11'>"
+#define TRACK_HELP  "<div class='help'>Follow one flight anywhere in the world, e.g. family on board, by its ticket number, callsign or registration. It stays first in the list, with an eye. Out of reach of any receiver it is moved along its route by estimate. Track again reloads it; Stop returns to the nearest. Applies at once, no restart.</div></div>"
+#else
+#define TRACK_INPUT "<input id='trk_id' placeholder='callsign, reg or hex' maxlength='11'>"
+#define TRACK_HELP  "<div class='help'>Follow one flight anywhere in the world, e.g. family on board. While it is in the air the screen shows only that flight; Stop returns to your sky. Applies at once, no restart.</div></div>"
+#endif
 
 static const char *TAG = "web";
 
@@ -174,12 +183,12 @@ static const char INDEX_HTML[] =
 "</div></div></div><div class='wrap'>"
 "<div id='t_live' class='tabpane on'>"
 "<div class='cfgcard' style='margin:0 0 14px'><h4>Track a flight</h4><div class='trk'>"
-"<input id='trk_id' placeholder='callsign, reg or hex' maxlength='11'>"
+TRACK_INPUT
 "<button type='button' onclick='trkSet(true)'>Track</button>"
 "<button type='button' class='ghost' onclick='trkSel()'>Use selected</button>"
 "<button type='button' class='ghost' onclick='trkSet(false)'>Stop</button>"
 "<span id='trk_st' class='pill'>off</span></div>"
-"<div class='help'>Follow one flight anywhere in the world, e.g. family on board. While it is in the air the screen shows only that flight; Stop returns to your sky. Applies at once, no restart.</div></div>"
+TRACK_HELP
 "<div class='cards' id='cards'></div>"
 "<div id='map'></div>"
 "<div class='tw'><table><thead><tr><th>Flight</th><th>Airline</th><th>Aircraft</th><th>Route</th>"
@@ -679,10 +688,10 @@ static const char INDEX_HTML[] =
 "return `<tr><td class=dim>${new Date(+p[0]*1000).toLocaleString()}</td><td><b>${p[2]||''}</b></td>"
 "<td class=dim>${p[1]||''}</td><td>${p[3]||''}</td></tr>`;}).join('')||'<tr><td class=dim>empty</td></tr>';}"
 "async function trkLoad(){try{const r=await fetch('/api/track');const t=await r.json();"
-"const st=document.getElementById('trk_st');st.textContent=t.on?'tracking '+t.id:'off';st.classList.toggle('on',t.on);"
+"const st=document.getElementById('trk_st');st.textContent=t.on?(t.info||'tracking '+t.id):'off';st.classList.toggle('on',t.on);"
 "const i=document.getElementById('trk_id');if(document.activeElement!==i&&t.id)i.value=t.id;}catch(e){}}"
 "async function trkSet(on){const id=document.getElementById('trk_id').value.trim().toUpperCase();"
-"await fetch('/api/track',{method:'POST',body:JSON.stringify(on?{id:id,on:true}:{on:false})});trkLoad();}"
+"await fetch('/api/track',{method:'POST',body:JSON.stringify(on?{id:id,on:true}:{on:false})});trkLoad();setTimeout(trkLoad,9000);}"
 "function trkSel(){const f=((lastd&&lastd.flights)||[]).find(x=>x.hex===selHex);"
 "if(f)document.getElementById('trk_id').value=(f.callsign||f.reg||f.hex).trim();}"
 "(async()=>{await load();await loadCfg();await trkLoad();})();setInterval(load,5000);setInterval(trkLoad,15000);"
@@ -1479,10 +1488,19 @@ static esp_err_t track_req(httpd_req_t *req)
         cJSON_Delete(root);
         settings_save();
     }
-    char out[96];
-    char id[24];
+    char out[240];
+    char id[24], info[128] = "";
     json_escape_min(c->track_id, id, sizeof(id));
-    snprintf(out, sizeof(out), "{\"id\":\"%s\",\"on\":%s}", id, c->track_on ? "true" : "false");
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+    if (req->method == HTTP_POST) {
+        flight_task_track_now();
+    } else if (c->track_on && lvgl_port_lock(1000)) {
+        ui_tracked_info(info, sizeof(info));
+        lvgl_port_unlock();
+    }
+#endif
+    snprintf(out, sizeof(out), "{\"id\":\"%s\",\"on\":%s,\"info\":\"%s\"}", id,
+             c->track_on ? "true" : "false", info);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, out);
 }

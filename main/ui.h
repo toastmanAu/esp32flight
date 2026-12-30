@@ -46,6 +46,12 @@ const char *ui_update_tag(void);
 /* Home coordinates (after geolocation) - used by the radar map view. */
 void ui_set_home(double lat, double lon);
 
+/* Bar display only: the tracked flight is shown along with the others.
+ * id NULL: tracking is off; ac NULL: not in sight at the moment. */
+void ui_set_tracked(const char *id, const aircraft_t *ac);
+/* A sentence about it for the web panel. Both under the LVGL lock. */
+void ui_tracked_info(char *out, size_t n);
+
 /* Replace displayed flight data. Routes are looked up via routes_get_cached
  * and snapshotted, so later touch interactions don't race the network task. */
 void ui_update(const aircraft_list_t *list);

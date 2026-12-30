@@ -1,6 +1,7 @@
 #include "flight_task.h"
 #include "units.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -695,6 +696,131 @@ static void track_events(const char *id, const aircraft_t *ac)
     }
 }
 
+static volatile bool s_track_now;
+
+void flight_task_track_now(void)
+{
+    s_track_now = true;
+}
+
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+/* CX174, as on a ticket, to the callsign CPA174 */
+static void track_radio_callsign(bool again)
+{
+    static char done[sizeof(((settings_t *)0)->track_id)];
+    settings_t *c = settings_get();
+    char id[sizeof(done)], url[80];
+    strlcpy(id, c->track_id, sizeof(id));
+    if (!again && strcmp(id, done) == 0) {
+        return;
+    }
+    strlcpy(done, id, sizeof(done));
+    if (strlen(id) < 3 || !isdigit((unsigned char)id[2])) {
+        return;
+    }
+    for (const char *p = id; *p; p++) {
+        if (!isalnum((unsigned char)*p)) {
+            return;
+        }
+    }
+    char *buf = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+    if (buf == NULL) {
+        return;
+    }
+    snprintf(url, sizeof(url), "https://api.adsbdb.com/v0/callsign/%s", id);
+    if (http_get_to_buffer_t(url, buf, 4096, NULL, 6000) == ESP_OK) {
+        cJSON *j = cJSON_Parse(buf);
+        const cJSON *cs = cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetObjectItem(j, "response"),
+                                                                  "flightroute"), "callsign_icao");
+        if (cJSON_IsString(cs) && cs->valuestring[0] && strlen(cs->valuestring) < CALLSIGN_LEN &&
+            strcmp(c->track_id, id) == 0) {
+            ESP_LOGI(TAG, "tracking %s as %s", id, cs->valuestring);
+            strlcpy(c->track_id, cs->valuestring, sizeof(c->track_id));
+            strlcpy(done, c->track_id, sizeof(done));
+            settings_save();
+        }
+        cJSON_Delete(j);
+    }
+    free(buf);
+}
+
+static bool track_match(const aircraft_t *ac, const char *id)
+{
+    return strcasecmp(ac->callsign, id) == 0 || strcasecmp(ac->reg, id) == 0 ||
+           strcasecmp(ac->hex, id) == 0;
+}
+
+/* The tracked flight is shown next to the normal sky, not instead of it.
+ * It costs a request of its own only while it is out of range. */
+static void track_poll(const aircraft_list_t *list, bool list_ok, double lat, double lon, int64_t now)
+{
+    static int64_t next_ms;
+    static int misses;
+    static bool live;          /* in sight, as far as the screen knows */
+    static char last[sizeof(((settings_t *)0)->track_id)];
+    const settings_t *c = settings_get();
+    bool on = c->track_on && c->track_id[0] != '\0';
+    if (on) {
+        track_radio_callsign(s_track_now);
+    }
+    char id[sizeof(last)];
+    strlcpy(id, on ? c->track_id : "", sizeof(id));
+    aircraft_t ac;
+    bool found = false, asked = false;
+    for (int i = 0; on && list_ok && i < list->count && !found; i++) {
+        if (track_match(&list->ac[i], id)) {
+            ac = list->ac[i];
+            found = asked = true;
+        }
+    }
+    bool changed = strcmp(id, last) != 0;
+    if (changed || s_track_now) {
+        s_track_now = false;
+        strlcpy(last, id, sizeof(last));
+        next_ms = 0;
+        misses = 0;
+    }
+    if (changed && !found) {
+        /* onto the screen with this cycle's redraw; finding it takes several
+         * requests, which the next poll makes */
+        live = false;
+        if (lvgl_port_lock(2000)) {
+            ui_set_tracked(on ? id : NULL, NULL);
+            lvgl_port_unlock();
+        }
+        return;
+    }
+    if (on) {
+        if (!found && now >= next_ms) {
+            vTaskDelay(pdMS_TO_TICKS(1100));   /* the list was just asked for */
+            found = flight_fetch_track(id, lat, lon, &ac) == ESP_OK;
+            asked = true;
+        }
+        if (found) {
+            misses = 0;
+            next_ms = 0;
+        } else if (asked && ++misses >= 3) {
+            next_ms = now + 60000;             /* gone, or not there yet */
+        }
+        const char *cs = found && ac.callsign[0] ? ac.callsign : id;
+        if (asked && routes_get_cached(cs) == NULL && strchr(cs, '-') == NULL) {
+            routes_fetch(cs, found ? ac.lat : 0, found ? ac.lon : 0, found && ac.has_pos,
+                         found ? ac.track_deg : -1, found ? ac.gs_kts : 0, found ? ac.baro_rate_fpm : 0);
+        }
+        if (found || (asked && misses >= 3)) {
+            track_events(id, found ? &ac : NULL);
+        } else if (live) {
+            return;            /* an answer or two missing means nothing */
+        }
+        live = found;
+    }
+    if (lvgl_port_lock(2000)) {
+        ui_set_tracked(on ? id : NULL, found ? &ac : NULL);
+        lvgl_port_unlock();
+    }
+}
+#endif
+
 static volatile double s_x_lat, s_x_lon;
 
 /* Header weather, METAR/TAF station and the daily update check live in the
@@ -997,9 +1123,12 @@ static void flight_task(void *arg)
          * is in the air the screen shows only that flight, otherwise the
          * normal sky with a note in the header. A miss is re-asked once a
          * minute, not every cycle. */
+        bool tracking = false;
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+        track_poll(list, err == ESP_OK, lat, lon, tick_ms);
+#else
         static int64_t s_track_next_ms;
         static bool s_track_found;
-        bool tracking = false;
         {
             const settings_t *tc = settings_get();
             if (tc->track_on && tc->track_id[0] != '\0') {
@@ -1022,6 +1151,7 @@ static void flight_task(void *arg)
                 s_track_next_ms = 0;
             }
         }
+#endif
         fetch_attempts++;
         if (!primed && (err == ESP_OK || fetch_attempts >= 3)) {
             primed = true;   /* don't starve weather forever on a bad link */
@@ -1230,9 +1360,11 @@ static void flight_task(void *arg)
             } else if (tracking) {
                 snprintf(status, sizeof(status), L()->track_fmt,
                          settings_get()->track_id, (int)(list->ac[0].dist_nm * 1.852f));
+#if !CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
             } else if (settings_get()->track_on && settings_get()->track_id[0]) {
                 snprintf(status, sizeof(status), L()->track_wait_fmt,
                          settings_get()->track_id, list->count);
+#endif
             } else {
                 snprintf(status, sizeof(status), L()->status_fmt,
                          city[0] ? city : "home", list->count,

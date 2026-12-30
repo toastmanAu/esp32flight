@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -750,6 +752,21 @@ esp_err_t flight_fetch_track(const char *id, double lat, double lon, aircraft_t 
     }
     for (int k = 0; k < nk; k++) {
         char url[96];
+#if CONFIG_CANFLIGHT_BOARD_TDISPLAY_LONG
+        /* adsb.lol gives an address 500 requests a day, less than an hour
+         * of tracking along with the normal polling: adsb.fi first, which
+         * takes one a second */
+        if (k > 0) {
+            vTaskDelay(pdMS_TO_TICKS(1100));
+        }
+        snprintf(url, sizeof(url), "https://opendata.adsb.fi/api/v2/%s/%s",
+                 strcmp(kinds[k], "reg") == 0 ? "registration" : kinds[k], q);
+        esp_err_t err = http_get_to_buffer_t(url, buf, 32 * 1024, NULL, 6000);
+        if (err != ESP_OK) {
+            snprintf(url, sizeof(url), "https://api.adsb.lol/v2/%s/%s", kinds[k], q);
+            err = http_get_to_buffer_t(url, buf, 32 * 1024, NULL, 6000);
+        }
+#else
         snprintf(url, sizeof(url), "https://api.adsb.lol/v2/%s/%s", kinds[k], q);
         esp_err_t err = http_get_to_buffer_t(url, buf, 32 * 1024, NULL, 6000);
         if (err != ESP_OK) {
@@ -758,6 +775,7 @@ esp_err_t flight_fetch_track(const char *id, double lat, double lon, aircraft_t 
                      strcmp(kinds[k], "reg") == 0 ? "registration" : kinds[k], q);
             err = http_get_to_buffer_t(url, buf, 32 * 1024, NULL, 6000);
         }
+#endif
         if (err == ESP_OK && track_from_json(buf, lat, lon, out)) {
             return ESP_OK;
         }

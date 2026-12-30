@@ -22,3 +22,6 @@ typedef struct {
 } app_stats_t;
 
 void flight_stats_get(app_stats_t *out);
+
+/* Look for the tracked flight at the next poll, not a minute later. */
+void flight_task_track_now(void);
